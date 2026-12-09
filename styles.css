@@ -547,3 +547,33 @@ dialog#sheet::backdrop { animation: fadeIn .25s; }
 @keyframes unlock { 0% { transform: scale(.9); filter: saturate(0) brightness(.6); } 60% { transform: scale(1.04); filter: none; } 100% { transform: scale(1); } }
 
 .done-pill.quiet { background: var(--night-2); border-color: var(--line); color: var(--muted); box-shadow: none; }
+
+/* ---------- milestones, group, recap, journal, organizer ---------- */
+.milestone {
+  text-align: center; margin-top: -6px; font: 700 1.1rem/1.3 var(--display);
+  background: var(--aurora); -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.milestone.fresh { animation: popIn .7s cubic-bezier(.2, 1.6, .4, 1) .3s backwards; }
+.countdown { font-weight: 700; color: #FFD39A; }
+.all-done {
+  margin-top: 14px; text-align: center; font: 700 1.05rem/1.3 var(--display);
+  background: linear-gradient(120deg, rgba(45, 226, 170, .2), rgba(244, 114, 182, .2)); border-color: rgba(45, 226, 170, .35);
+}
+.badge {
+  display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 99px; vertical-align: 2px;
+  font: 700 .7rem/1.4 var(--body); color: var(--night); background: var(--aurora-soft);
+}
+.recap .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.stat { display: grid; gap: 2px; justify-items: center; text-align: center; padding: 12px 6px; border-radius: 14px; background: rgba(255, 255, 255, .05); }
+.stat-num { font: 800 1.9rem/1 var(--display); background: var(--aurora); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.journal-card { gap: 10px; justify-items: start; }
+.journal-card .checklist-head { width: 100%; }
+.journal-preview { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); font-style: italic; }
+.journal-past { display: grid; gap: 10px; max-height: 40dvh; overflow: auto; }
+.reminder .btn.link { justify-self: center; }
+.organizer label { font-weight: 700; margin-top: 6px; }
+.org-people { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; width: 100%; }
+.org-people li { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 14px; border-radius: 14px; background: var(--glass); border: 1px solid var(--line); }
+.org-people .pname { flex: 1; min-width: 0; }
+.small-btn { min-height: 40px; padding: 6px 12px; font-size: .85rem; border-radius: 12px; }
+.danger-text { color: var(--alarm); }

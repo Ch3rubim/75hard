@@ -5,6 +5,18 @@
   const DEMO = !C.SUPABASE_URL || !C.SUPABASE_ANON_KEY;
   const ME_KEY = 'hard75.me';
   const INSTALL_KEY = 'hard75.installDismissed';
+  const REMINDER_KEY = 'hard75.reminderDismissed';
+  const CODE_KEY = 'hard75.code';
+  // An invite link carries the group code after '#code='. Keep it, then tidy the address bar.
+  function takeCodeFromLink() {
+    const m = location.hash.match(/code=([^&]+)/);
+    if (!m) return false;
+    try { localStorage.setItem(CODE_KEY, decodeURIComponent(m[1])); } catch { /* ignore */ }
+    history.replaceState(null, '', location.pathname + location.search);
+    return true;
+  }
+  takeCodeFromLink();
+  const groupCode = () => localStorage.getItem(CODE_KEY) || '';
   const ROLLOVER_HOUR = 3; // a 12:30am check-in still counts for the day before
 
   // ---------- dates (all 'YYYY-MM-DD' in the phone's local time) ----------
@@ -63,9 +75,13 @@
         throw e;
       } finally { clearTimeout(timer); }
     },
-    board: since => Supa.call('get_board', { p_since: since }),
-    join: (name, pin, birthday) => Supa.call('join_challenge', { p_name: name, p_pin: pin, p_birthday: birthday || '' }),
-    signIn: (id, pin) => Supa.call('sign_in', { p_id: id, p_pin: pin }),
+    board: (since, me) => Supa.call('get_board', { p_since: since, p_code: groupCode() || null, p_id: me && me.key ? me.id : null, p_key: me && me.key ? me.key : null }),
+    join: (name, pin, birthday) => Supa.call('join_challenge', { p_name: name, p_pin: pin, p_birthday: birthday || '', p_code: groupCode() || null }),
+    signIn: (id, pin) => Supa.call('sign_in', { p_id: id, p_pin: pin, p_code: groupCode() || null }),
+    adminInfo: (id, key) => Supa.call('admin_info', { p_id: id, p_key: key }),
+    adminSetCode: (id, key, code) => Supa.call('admin_set_code', { p_id: id, p_key: key, p_code: code }),
+    adminResetPin: (id, key, target, pin) => Supa.call('admin_reset_pin', { p_id: id, p_key: key, p_target: target, p_pin: pin }),
+    adminRemove: (id, key, target) => Supa.call('admin_remove', { p_id: id, p_key: key, p_target: target }),
     signOut: (id, key) => Supa.call('sign_out', { p_id: id, p_key: key }),
     setDone: (id, key, day, done) => Supa.call('set_checkin', { p_id: id, p_key: key, p_day: day, p_done: done }),
     restart: (id, key, day) => Supa.call('restart_count', { p_id: id, p_key: key, p_day: day }),
@@ -100,7 +116,7 @@
           encourage: i % 3 ? 'Ask me if I got my outdoor workout in.' : '',
           reading: i % 2 ? 'Mere Christianity' : 'Bible in a year',
           extras: ['No social media', '', 'No caffeine\nCold shower', '', 'Sober-minded'][i % 5],
-          joined: C.SOFT_START,
+          joined: C.SOFT_START, admin: i === 0,
         });
         db.pins[id] = '0000';
         const reliability = 0.98 - i * 0.025;
@@ -118,11 +134,16 @@
     const pinCheck = (db, id, pin) => !db.pins[id] ? 'no_user' : db.pins[id] === pin ? 'ok' : 'bad_pin';
     const newKey = (db, id) => { const k = 'demo-key-' + Math.random().toString(36).slice(2); (db.sessions = db.sessions || {})[k] = id; return k; };
     const auth = (db, id, key) => (db.sessions || {})[key] === id ? 'ok' : 'signed_out';
+    const norm = c => (c || '').replace(/\s/g, '').toLowerCase();
+    const codeOk = (db, code) => !db.code || norm(db.code) === norm(code);
+    const adminOk = (db, id, key) => { const s = auth(db, id, key); if (s !== 'ok') return s; return db.people.find(p => p.id === id && p.admin) ? 'ok' : 'not_admin'; };
     const wait = v => new Promise(r => setTimeout(() => r(v), 120));
     return {
-      board: since => {
+      board: (since, me) => {
         const db = load();
+        if (!(me && me.key && auth(db, me.id, me.key) === 'ok') && !codeOk(db, groupCode())) return wait({ status: 'need_code' });
         return wait({
+          status: 'ok',
           people: [...db.people].sort((a, b) => a.name.localeCompare(b.name)),
           checkins: db.checkins.filter(c => c[1] >= since),
           resets: db.resets.filter(c => c[1] >= since),
@@ -131,6 +152,7 @@
       },
       join: (name, pin, birthday) => {
         const db = load();
+        if (!codeOk(db, groupCode())) return wait({ status: 'need_code' });
         if (db.people.some(p => p.name.trim().toLowerCase() === name.trim().toLowerCase())) return wait({ status: 'name_taken' });
         const id = 'demo-' + Date.now();
         db.people.push({ id, name: name.trim(), birthday: birthday || '', diet: '', mods: '', encourage: '', reading: '', extras: '', joined: today() });
@@ -142,7 +164,9 @@
         return wait({ status: 'ok', id, key });
       },
       signIn: (id, pin) => {
-        const db = load(); const s = pinCheck(db, id, pin);
+        const db = load();
+        if (!codeOk(db, groupCode())) return wait({ status: 'need_code' });
+        const s = pinCheck(db, id, pin);
         if (s !== 'ok') return wait({ status: s });
         const key = newKey(db, id); save(db);
         return wait({ status: 'ok', key });
@@ -176,6 +200,30 @@
         Object.assign(person, { birthday: p.birthday || '', diet: p.diet, mods: p.mods, encourage: p.encourage, reading: p.reading, extras: p.extras });
         save(db); return wait({ status: 'ok' });
       },
+      adminInfo: (id, key) => { const db = load(); const s = adminOk(db, id, key); return wait(s === 'ok' ? { status: 'ok', code: db.code || null } : { status: s }); },
+      adminSetCode: (id, key, code) => {
+        const db = load(); const s = adminOk(db, id, key);
+        if (s !== 'ok') return wait({ status: s });
+        if (norm(code).length < 6 || norm(code).length > 40) return wait({ status: 'bad_code' });
+        db.code = code.trim(); save(db); return wait({ status: 'ok' });
+      },
+      adminResetPin: (id, key, target, pin) => {
+        const db = load(); const s = adminOk(db, id, key);
+        if (s !== 'ok') return wait({ status: s });
+        if (!/^\d{4}$/.test(pin)) return wait({ status: 'bad_pin_format' });
+        db.pins[target] = pin;
+        for (const k of Object.keys(db.sessions || {})) if (db.sessions[k] === target && k !== key) delete db.sessions[k];
+        save(db); return wait({ status: 'ok' });
+      },
+      adminRemove: (id, key, target) => {
+        const db = load(); const s = adminOk(db, id, key);
+        if (s !== 'ok') return wait({ status: s });
+        if (target === id) return wait({ status: 'bad_target' });
+        db.people = db.people.filter(p => p.id !== target);
+        db.checkins = db.checkins.filter(c => c[0] !== target); db.resets = db.resets.filter(c => c[0] !== target);
+        db.cheers = db.cheers.filter(c => c[0] !== target && c[1] !== target);
+        save(db); return wait({ status: 'ok' });
+      },
     };
   })();
 
@@ -191,6 +239,9 @@
     bad_day: 'You can only check in for today or yesterday.',
     bad_target: "You can't cheer for yourself.",
     signed_out: 'This phone was signed out. Pick your name and enter your PIN.',
+    need_code: 'The group code is needed. It’s in the WhatsApp chat.',
+    bad_code: 'Make the code at least 6 letters or numbers.',
+    not_admin: 'Only the organizer can do that.',
   };
   const statusText = s => STATUS_TEXT[s] || 'Something went wrong. Try again.';
 
@@ -260,7 +311,15 @@
 
   async function refresh(opts) {
     try {
-      const data = await withTimeout(api.board(C.SOFT_START || C.HARD_START), 12000);
+      const data = await withTimeout(api.board(C.SOFT_START || C.HARD_START, state.me), 12000);
+      if (data.status === 'need_code') {
+        // a phone with a key never lands here, so any saved sign-in is stale
+        if (state.me) saveMe(null);
+        state.needCode = true; state.loaded = true; state.loadError = '';
+        if (!(opts && opts.quiet && typing())) render();
+        return;
+      }
+      state.needCode = false;
       state.people = data.people || [];
       state.done = new Set((data.checkins || []).map(([id, d]) => id + '|' + d));
       const resets = new Map();
@@ -503,6 +562,24 @@
     }
   }
 
+  // ---------- milestones ----------
+  const MILESTONES = {
+    soft: { 7: 'One week in.', 14: 'Two weeks of soft December.', 31: 'Soft December done. Jan 1, it gets real.' },
+    hard: { 10: 'Double digits.', 25: 'A third of the way there.', 38: 'Halfway.', 50: 'Two thirds done.', 70: 'Five days left.', 75: 'Day 75. You did it. See you at dinner.' },
+  };
+  const milestoneFor = (phase, n) => (MILESTONES[phase.key] || {})[n] || null;
+
+  // ---------- journal (on this phone only) ----------
+  const JOURNAL_PREFIX = 'hard75.journal.';
+  function getJournal(id) {
+    try { const j = JSON.parse(localStorage.getItem(JOURNAL_PREFIX + id)); return j && typeof j === 'object' ? j : {}; } catch { return {}; }
+  }
+  function setJournalEntry(id, d, text) {
+    const j = getJournal(id);
+    if (text.trim()) j[d] = text; else delete j[d];
+    localStorage.setItem(JOURNAL_PREFIX + id, JSON.stringify(j));
+  }
+
   // ---------- today's checklist (ticks kept on this phone; the check-in itself is shared) ----------
   const TICKS_PREFIX = 'hard75.ticks.';
   function getTicks(id, d) {
@@ -583,12 +660,15 @@
       return wrap;
     }
 
+    if (state.needCode) { wrap.append(codeForm()); return wrap; }
+
     if (L.step === 'pin') {
       const p = person(L.personId);
       if (!p) { L.step = 'pick'; return loginView(); }
       wrap.append(pinForm(p, async pin => {
         const r = await run(() => api.signIn(p.id, pin));
         if (!r) return;
+        if (r.status === 'need_code') { state.needCode = true; render(); return; }
         if (r.status === 'ok') { saveMe({ id: p.id, key: r.key }); state.tab = 'today'; L.step = 'pick'; L.error = ''; render(); }
         else { L.error = statusText(r.status); state.fx.pinError = true; render(); }
       }, () => { L.step = 'pick'; L.error = ''; render(); }));
@@ -603,6 +683,27 @@
       state.people.length ? list : h('p', { class: 'muted' }, 'Nobody has joined yet. Be the first.'),
       h('button', { class: 'btn glass wide', onclick: () => { L.step = 'join'; L.error = ''; render(); } }, 'I’m not on the list yet'));
     return wrap;
+  }
+
+  function codeForm() {
+    const input = h('input', { id: 'group-code', type: 'text', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', maxlength: '40', value: draft('group-code', ''), oninput: keep('group-code') });
+    return h('form', {
+      class: 'stack', onsubmit: async e => {
+        e.preventDefault();
+        const v = input.value.trim();
+        if (!v) return;
+        localStorage.setItem(CODE_KEY, v);
+        state.codeTried = true;
+        await run(() => refresh());
+        if (state.needCode) { state.fx.pinError = true; render(); }
+        else { state.drafts = {}; state.codeTried = false; }
+      },
+    },
+      h('label', { for: 'group-code', class: 'big-label' }, 'Enter the group code'),
+      h('p', { class: 'hint' }, 'It’s in the WhatsApp chat. You only need it once on this phone.'),
+      input,
+      state.codeTried ? h('p', { class: 'error' }, 'That code doesn’t match. Check the chat and try again.') : null,
+      h('button', { class: 'btn primary wide', type: 'submit', disabled: state.busy }, 'Continue'));
   }
 
   function pinForm(p, onDone, onBack) {
@@ -647,6 +748,7 @@
         const v = { name: name.value.trim(), pin: pin.value };
         const r = await run(() => api.join(v.name, v.pin, bday.read()));
         if (!r) return;
+        if (r.status === 'need_code') { state.needCode = true; L.step = 'pick'; return render(); }
         if (r.status !== 'ok') { L.error = statusText(r.status); return render(); }
         saveMe({ id: r.id, key: r.key });
         L.step = 'pick'; L.error = ''; state.drafts = {};
@@ -721,11 +823,20 @@
 
     if (phase.key === 'after') {
       const n = streak(me.id, t, phase);
+      let total = 0, best = 0, run = 0;
+      for (let i = 0; i < phase.length; i++) {
+        const d = addDays(phase.start, i);
+        if (isDone(me.id, d)) { total++; run++; best = Math.max(best, run); } else run = 0;
+      }
+      const restarts = (state.resets.get(me.id) || []).filter(d => d >= phase.start && d <= phase.end).length;
+      const stat = (num, label) => h('div', { class: 'stat' }, h('span', { class: 'stat-num' }, num), h('span', { class: 'muted small' }, label));
       add(topBar('75 Hard is finished'),
         h('section', { class: 'hero done' }, ring(n / phase.length, 'today'),
           h('div', { class: 'hero-num' }, liveNum('today', n), h('span', { class: 'of' }, 'days in your final run'))),
-        h('p', { class: 'hero-caption' }, 'You did hard things. See you at dinner.'),
-        grid(me.id, t, phase));
+        h('p', { class: 'hero-caption' }, 'You did hard things.'),
+        h('section', { class: 'card recap' }, h('h2', {}, 'Your 75'),
+          h('div', { class: 'stats' }, stat(total, 'days checked in'), stat(best, 'longest run'), stat(restarts, restarts === 1 ? 'restart, owned' : 'restarts, owned'))),
+        grid(me.id, t, phase), journalCard(me, t));
       return box;
     }
 
@@ -742,16 +853,30 @@
         h('span', { class: 'label' }, 'Day'),
         liveNum('today', n),
         h('span', { class: 'of' }, `of ${phase.length}`)));
-    if (fx.checked) afterRender(() => { const [x, y] = centerOf(hero); burst(x, y, { count: 90, power: 11 }); setTimeout(() => burst(x, y - 40, { count: 40, power: 7 }), 260); });
+    if (fx.checked) afterRender(() => {
+      const [x, y] = centerOf(hero);
+      burst(x, y, { count: 90, power: 11 });
+      setTimeout(() => burst(x, y - 40, { count: 40, power: 7 }), 260);
+      if (fx.milestone) {
+        // a milestone gets a bigger show: fireworks from both sides
+        setTimeout(() => burst(innerWidth * 0.15, innerHeight * 0.35, { count: 110, power: 13 }), 500);
+        setTimeout(() => burst(innerWidth * 0.85, innerHeight * 0.3, { count: 110, power: 13 }), 750);
+        setTimeout(() => burst(x, y, { count: 140, power: 15 }), 1050);
+        if (navigator.vibrate) navigator.vibrate([30, 60, 30, 60, 80]);
+      }
+    });
+    const milestone = doneToday ? milestoneFor(phase, n) : null;
 
     add(
       topBar(phase.key === 'soft' ? `75 Soft, day ${gd} of ${phase.length}` : `Group day ${gd} of ${phase.length}`, fmtDate(t)),
       hero,
-      h('p', { class: 'hero-caption' }, doneToday ? 'Done for today. Rest up.'
-        : restartedToday ? 'You owned it. Your new Day 1 starts tomorrow.' : 'Tick off each one, then check in.'),
+      milestone ? h('p', { class: 'milestone' + (fx.milestone ? ' fresh' : '') }, milestone)
+        : h('p', { class: 'hero-caption' }, doneToday ? 'Done for today. Rest up.'
+          : restartedToday ? 'You owned it. Your new Day 1 starts tomorrow.' : 'Tick off each one, then check in.'),
       specialDay(me, t, phase),
       restartedToday ? null : checklist(me, t, phase, doneToday),
       waterCard(me, t, phase),
+      journalCard(me, t),
       fans.length ? h('p', { class: 'cheers' }, h('span', { class: 'flame', 'aria-hidden': 'true' }, '🔥'),
         h('span', {}, `${listNames(fans)} cheered you on today.`)) : null);
 
@@ -772,7 +897,7 @@
           h('button', { class: 'btn glass', disabled: state.busy, onclick: () => restartSheet(me, t, phase, open) }, 'No, I missed it'))));
     }
 
-    add(installCard(), planNudge(me, t), grid(me.id, t, phase),
+    add(reminderCard(), installCard(), planNudge(me, t), grid(me.id, t, phase),
       h('button', { class: 'btn link center', onclick: () => restartSheet(me, t, phase) }, 'I missed a day'));
     return box;
   }
@@ -840,6 +965,7 @@
         class: 'checkin' + (state.busy ? ' firing' : ''), disabled: state.busy, onclick: async () => {
           if (await write(() => api.setDone(me.id, state.me.key, t, true))) {
             state.fx.checked = true;
+            state.fx.milestone = milestoneFor(phase, n);
             if (navigator.vibrate) navigator.vibrate([20, 40, 30]);
             await refresh();
           }
@@ -933,6 +1059,59 @@
     return h('div', { class: 'card' },
       h('p', {}, `Post your diet, changes to the rules and how we can encourage you${due}.`),
       h('button', { class: 'btn glass', onclick: () => { state.tab = 'plan'; render(); window.scrollTo(0, 0); } }, 'Write my plan'));
+  }
+
+  // A daily 9pm calendar event until the dinner. reminder.ics opens the phone's own calendar.
+  function reminderCard() {
+    if (localStorage.getItem(REMINDER_KEY)) return null;
+    const hide = () => { localStorage.setItem(REMINDER_KEY, '1'); render(); };
+    return h('div', { class: 'card reminder' },
+      h('p', {}, h('strong', {}, 'Get a 9pm nudge. '), 'Adds a daily reminder to your calendar until March 16. You can change the time in your calendar.'),
+      h('div', { class: 'row-2' },
+        h('a', { class: 'btn glass', href: 'reminder.ics', onclick: () => setTimeout(hide, 500) }, 'Add reminder'),
+        h('button', { class: 'btn link', onclick: hide }, 'No thanks')));
+  }
+
+  function journalCard(me, t) {
+    const text = getJournal(me.id)[t] || '';
+    return h('section', { class: 'card journal-card' },
+      h('div', { class: 'checklist-head' }, h('h2', {}, 'Journal'), h('p', { class: 'muted small' }, 'Optional, only on this phone')),
+      text ? h('p', { class: 'journal-preview' }, text.length > 140 ? text.slice(0, 140) + '…' : text)
+        : h('p', { class: 'muted' }, 'What are you learning from your reading? Any thoughts along the way?'),
+      h('button', { class: 'btn glass', onclick: () => journalSheet(me, t) }, text ? 'Keep writing' : 'Write today’s entry'));
+  }
+
+  function journalSheet(me, t) {
+    const sheet = document.getElementById('sheet');
+    let timer;
+    const area = h('textarea', { id: 'journal-today', rows: '7', maxlength: '5000', placeholder: 'Write anything. Nobody else can see this.' }, getJournal(me.id)[t] || '');
+    const saved = h('p', { class: 'hint', role: 'status' }, '');
+    area.addEventListener('input', () => {
+      clearTimeout(timer);
+      saved.textContent = '';
+      timer = setTimeout(() => { setJournalEntry(me.id, t, area.value); saved.textContent = 'Saved on this phone.'; }, 400);
+    });
+    const entries = Object.entries(getJournal(me.id)).filter(([d]) => d !== t).sort((a, b) => b[0].localeCompare(a[0]));
+    const download = () => {
+      setJournalEntry(me.id, t, area.value);
+      const all = Object.entries(getJournal(me.id)).sort((a, b) => a[0].localeCompare(b[0]));
+      const body = all.map(([d, x]) => `${fmtLong(d)}\n\n${x}\n`).join('\n---\n\n');
+      const a = h('a', { href: URL.createObjectURL(new Blob([body], { type: 'text/plain' })), download: '75-hard-journal.txt' });
+      document.body.append(a); a.click(); a.remove();
+    };
+    sheet.replaceChildren(h('form', { method: 'dialog', class: 'sheet-body' },
+      h('span', { class: 'grabber', 'aria-hidden': 'true' }),
+      h('h2', {}, `Journal, ${fmtDate(t)}`),
+      h('p', { class: 'muted small' }, 'Saved on this phone only. Nobody else can read it, not even the organizer.'),
+      area, saved,
+      entries.length ? h('section', { class: 'journal-past' }, h('h3', { class: 'mini-title' }, 'Earlier entries'),
+        entries.map(([d, x]) => h('div', { class: 'plan-part' }, h('h3', {}, fmtLong(d)), h('p', { class: 'pre' }, x)))) : null,
+      h('div', { class: 'row-2' },
+        h('button', { class: 'btn glass', type: 'button', onclick: download, disabled: !entries.length && !(getJournal(me.id)[t]) }, 'Download all'),
+        h('button', { class: 'btn primary', value: 'close', onclick: () => { clearTimeout(timer); setJournalEntry(me.id, t, area.value); } }, 'Done'))));
+    sheet.addEventListener('close', () => { clearTimeout(timer); setJournalEntry(me.id, t, area.value); render(); }, { once: true });
+    sheet.showModal();
+    setTimeout(() => area.focus(), 50);
   }
 
   function installCard() {
@@ -1043,7 +1222,7 @@
       h('button', { class: 'pmain', onclick: () => personSheet(p) },
         avatar(p, done ? 'ringed' : ''),
         h('span', { class: 'who' },
-          h('span', { class: 'pname' }, p.name, p.id === me.id ? h('span', { class: 'you' }, ' (you)') : null, isBirthday(p, t) ? ' 🎂' : null),
+          h('span', { class: 'pname' }, p.name, p.id === me.id ? h('span', { class: 'you' }, ' (you)') : null, isBirthday(p, t) ? ' 🎂' : null, p.admin ? h('span', { class: 'badge' }, 'Organizer') : null),
           h('span', { class: 'sub' }, n != null ? `Day ${n}` : '', !hasPlan(p) ? (n != null ? ', no plan yet' : 'No plan yet') : '')),
         done ? icon('check', 'done-mark') : null),
       cheerButton(me, p, t));
@@ -1055,6 +1234,17 @@
     const going = state.people.filter(p => !isDone(p.id, t));
     const meFirst = list => [...list.filter(p => p.id === me.id), ...list.filter(p => p.id !== me.id)];
     const total = state.people.length;
+    const allDone = active && total > 1 && done.length === total;
+    const countdown = phase.key === 'hard'
+      ? (t === C.HARD_END ? 'Dinner together tonight 🍽️' : `Dinner together in ${diffDays(C.HARD_END, t)} days`)
+      : phase.key === 'soft' ? `75 Hard starts in ${diffDays(C.HARD_START, t)} days` : null;
+    const banner = allDone ? h('p', { class: 'card all-done' }, 'Everyone’s done today. 🔥') : null;
+    if (allDone && lastVals.allDone !== t) afterRender(() => {
+      const [x, y] = centerOf(banner);
+      burst(x, y, { count: 120, power: 12 });
+      setTimeout(() => burst(x, y, { count: 60, power: 8 }), 300);
+    });
+    lastVals.allDone = allDone ? t : null;
 
     const head = active
       ? h('section', { class: 'group-hero' },
@@ -1063,6 +1253,7 @@
         h('div', { class: 'group-meta' },
           h('h1', {}, fmtLong(t)),
           h('p', { class: 'muted' }, phase.key === 'soft' ? `75 Soft, day ${groupDay(t, phase)} of ${phase.length}` : `Group day ${groupDay(t, phase)} of ${phase.length}`),
+          countdown ? h('p', { class: 'countdown' }, countdown) : null,
           h('p', { class: 'muted' }, 'Tap 🔥 to cheer someone on.')))
       : h('section', { class: 'group-meta pad-top' }, h('h1', {}, 'The group'), h('p', { class: 'muted' }, `${total} people in.`));
 
@@ -1070,7 +1261,7 @@
       h('h2', {}, title, h('span', { class: 'count' }, list.length)),
       h('ul', {}, meFirst(list).map(p => personRow(me, p, t, phase, active)))) : null;
 
-    return h('div', {}, head,
+    return h('div', {}, head, banner,
       active ? section('Still going', going) : null,
       active ? section('Done today', done) : section('Everyone', state.people));
   }
@@ -1175,8 +1366,10 @@
       h('button', { class: 'btn primary wide', type: 'submit', disabled: state.busy }, 'Save plan'));
 
     return h('div', {}, form,
+      me.admin ? organizerTools(me) : null,
       h('section', { class: 'account' },
         h('h2', {}, 'This phone'),
+        h('a', { class: 'btn glass', href: 'reminder.ics' }, 'Add a 9pm reminder to my calendar'),
         h('p', { class: 'muted' }, isIOS()
           ? 'To put the app on your home screen, open it in Safari, tap Share, then Add to Home Screen.'
           : 'To put the app on your home screen, tap your browser’s menu, then Add to Home screen.'),
@@ -1188,6 +1381,60 @@
             saveMe(null); state.drafts = {}; render();
           },
         }, 'Sign out')));
+  }
+
+  // ----- organizer -----
+  function organizerTools(me) {
+    const A = state.admin || (state.admin = { loaded: false, code: null, error: '' });
+    if (!A.loaded && !A.loading) {
+      A.loading = true;
+      api.adminInfo(me.id, state.me.key).then(r => {
+        A.loading = false; A.loaded = true;
+        if (r.status === 'ok') A.code = r.code; else A.error = statusText(r.status);
+        render();
+      }).catch(e => { A.loading = false; A.error = e.message; render(); });
+    }
+    const link = A.code ? `${location.origin}${location.pathname}#code=${encodeURIComponent(A.code)}` : '';
+    const invite = A.code ? `Join our 75 Hard check-in 🔥 ${link}\nPick “I’m not on the list yet”, choose a 4-digit PIN, and add your plan by Dec 28.` : '';
+    const codeInput = h('input', { id: 'admin-code', type: 'text', autocomplete: 'off', autocapitalize: 'none', maxlength: '40', value: draft('admin-code', A.code || ''), oninput: keep('admin-code') });
+    const saveCode = async () => {
+      const v = codeInput.value.trim();
+      if (await write(() => api.adminSetCode(me.id, state.me.key, v))) {
+        A.code = v; delete state.drafts['admin-code'];
+        localStorage.setItem(CODE_KEY, v);
+        toast('Group code saved. New phones need it now.');
+        render();
+      }
+    };
+    const copyInvite = async () => {
+      try { await navigator.clipboard.writeText(invite); toast('Invite copied. Paste it in the WhatsApp chat.'); }
+      catch { const ta = document.getElementById('invite-text'); if (ta) { ta.hidden = false; ta.select(); } toast('Copy the invite below.'); }
+    };
+    const resetPin = async p => {
+      const pin = prompt(`New 4-digit PIN for ${p.name}:`);
+      if (pin == null) return;
+      if (!/^\d{4}$/.test(pin.trim())) return toast(statusText('bad_pin_format'));
+      if (await write(() => api.adminResetPin(me.id, state.me.key, p.id, pin.trim())))
+        toast(p.id === me.id ? 'Your PIN was changed.' : `${p.name}’s PIN is now ${pin.trim()}. Their phones were signed out.`);
+    };
+    const remove = async p => {
+      if (!confirm(`Remove ${p.name} and all their check-ins? This can’t be undone.`)) return;
+      if (await write(() => api.adminRemove(me.id, state.me.key, p.id))) { toast(`${p.name} was removed.`); await refresh(); }
+    };
+    return h('section', { class: 'account organizer' },
+      h('h2', {}, 'Organizer tools'),
+      h('p', { class: 'muted' }, 'Only you see this.'),
+      A.error ? h('p', { class: 'error' }, A.error) : null,
+      h('label', { for: 'admin-code' }, 'Group code'),
+      h('p', { class: 'hint' }, A.code ? 'New phones need this code to see or join the group. Signed-in phones don’t.' : 'No code yet, so anyone with the link can see the group. Pick one with at least 6 letters or numbers.'),
+      h('div', { class: 'extra-add' }, codeInput, h('button', { type: 'button', class: 'btn glass', disabled: state.busy, onclick: saveCode }, 'Save')),
+      A.code ? h('button', { type: 'button', class: 'btn primary wide', onclick: copyInvite }, 'Copy invite for WhatsApp') : null,
+      A.code ? h('textarea', { id: 'invite-text', rows: '3', readonly: true, hidden: true }, invite) : null,
+      h('h3', { class: 'mini-title' }, 'People'),
+      h('ul', { class: 'org-people' }, state.people.map(p => h('li', {},
+        h('span', { class: 'pname' }, p.name, p.id === me.id ? h('span', { class: 'you' }, ' (you)') : null),
+        h('button', { type: 'button', class: 'btn glass small-btn', onclick: () => resetPin(p) }, 'Reset PIN'),
+        p.id === me.id ? null : h('button', { type: 'button', class: 'btn glass small-btn danger-text', onclick: () => remove(p) }, 'Remove')))));
   }
 
   // ----- rules -----
@@ -1226,6 +1473,7 @@
   // ---------- start ----------
   const sheetEl = document.getElementById('sheet');
   sheetEl.addEventListener('click', e => { if (e.target === sheetEl) sheetEl.close(); }); // tap outside to close
+  window.addEventListener('hashchange', () => { if (takeCodeFromLink()) refresh(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh({ quiet: true }); });
   setInterval(() => { if (!document.hidden && !state.busy) refresh({ quiet: true }); }, 60000);
   render();

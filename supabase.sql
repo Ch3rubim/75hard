@@ -59,6 +59,19 @@ create table if not exists public.cheers (
   check (from_id <> to_id)
 );
 
+-- The organizer can set the group code, reset PINs and remove people.
+alter table public.people add column if not exists is_admin boolean not null default false;
+-- The first person who joined runs the group (only if nobody does yet).
+update public.people set is_admin = true
+  where id = (select id from public.people order by created_at limit 1)
+    and not exists (select 1 from public.people where is_admin);
+
+-- Group settings, such as the code people need to see or join the group.
+create table if not exists public.settings (
+  key   text primary key,
+  value text not null
+);
+
 -- A signed-in phone. Only a hash of its key is stored.
 create table if not exists public.sessions (
   key_hash   text primary key,
@@ -75,7 +88,8 @@ alter table public.checkins enable row level security;
 alter table public.resets   enable row level security;
 alter table public.cheers   enable row level security;
 alter table public.sessions enable row level security;
-revoke all on public.people, public.pins, public.checkins, public.resets, public.cheers, public.sessions from anon, authenticated;
+alter table public.settings enable row level security;
+revoke all on public.people, public.pins, public.checkins, public.resets, public.cheers, public.sessions, public.settings from anon, authenticated;
 
 -- ---------- helpers (not reachable from the web) ----------
 
@@ -123,6 +137,28 @@ begin
   return 'signed_out';
 end $$;
 
+-- True when no group code is set, or the code matches (case and spaces ignored).
+-- A wrong code waits a second, to make guessing slow.
+create or replace function private.code_ok(p_code text) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare c text;
+begin
+  select value into c from public.settings where key = 'group_code';
+  if c is null or c = '' then return true; end if;
+  if lower(regexp_replace(coalesce(p_code, ''), '\s', '', 'g')) = lower(regexp_replace(c, '\s', '', 'g')) then return true; end if;
+  perform pg_sleep(1);
+  return false;
+end $$;
+
+create or replace function private.admin_ok(p_id uuid, p_key text) returns text
+language plpgsql security definer set search_path = public as $$
+declare s text := private.session_ok(p_id, p_key);
+begin
+  if s <> 'ok' then return s; end if;
+  if not exists (select 1 from public.people where id = p_id and is_admin) then return 'not_admin'; end if;
+  return 'ok';
+end $$;
+
 revoke all on schema private from public, anon, authenticated;
 revoke all on all functions in schema private from public, anon, authenticated;
 
@@ -136,15 +172,25 @@ drop function if exists public.save_plan(uuid, text, text, text, text, text, tex
 drop function if exists public.save_plan(uuid, text, text, text, text, text, text, text);
 drop function if exists public.sign_in(uuid, text);
 drop function if exists public.join_challenge(text, text, text);
+drop function if exists public.join_challenge(text, text, text, text);
+drop function if exists public.sign_in(uuid, text, text);
+drop function if exists public.get_board(date);
+drop function if exists public.get_board(date, text, uuid, text);
 
-create or replace function public.get_board(p_since date) returns json
-language sql stable security definer set search_path = public as $$
-  select json_build_object(
+-- Signed-in phones see the group with their key; everyone else needs the group code.
+create function public.get_board(p_since date, p_code text default null, p_id uuid default null, p_key text default null) returns json
+language plpgsql security definer set search_path = public as $$
+begin
+  if not ((p_id is not null and private.session_ok(p_id, p_key) = 'ok') or private.code_ok(p_code)) then
+    return json_build_object('status', 'need_code');
+  end if;
+  return json_build_object(
+    'status', 'ok',
     'people', coalesce((
       select json_agg(json_build_object(
         'id', id, 'name', name, 'birthday', birthday, 'diet', diet,
         'mods', mods, 'encourage', encourage, 'reading', reading, 'extras', extras,
-        'joined', (created_at at time zone 'America/Edmonton')::date
+        'joined', (created_at at time zone 'America/Edmonton')::date, 'admin', is_admin
       ) order by lower(name)) from public.people), '[]'::json),
     'checkins', coalesce((
       select json_agg(json_build_array(person_id, day)) from public.checkins where day >= p_since), '[]'::json),
@@ -153,29 +199,33 @@ language sql stable security definer set search_path = public as $$
     'cheers', coalesce((
       select json_agg(json_build_array(from_id, to_id, day)) from public.cheers
       where day >= private.local_today() - 2), '[]'::json)
-  )
-$$;
+  );
+end $$;
 
-create function public.join_challenge(p_name text, p_pin text, p_birthday text) returns json
+create function public.join_challenge(p_name text, p_pin text, p_birthday text, p_code text default null) returns json
 language plpgsql security definer set search_path = public, extensions as $$
 declare new_id uuid;
 begin
+  if not private.code_ok(p_code) then return json_build_object('status', 'need_code'); end if;
   if coalesce(p_pin, '') !~ '^\d{4}$' then return json_build_object('status', 'bad_pin_format'); end if;
   if char_length(trim(coalesce(p_name, ''))) not between 1 and 40 then return json_build_object('status', 'bad_name'); end if;
   if exists (select 1 from public.people where lower(trim(name)) = lower(trim(p_name))) then
     return json_build_object('status', 'name_taken');
   end if;
-  insert into public.people (name, birthday)
-    values (trim(p_name), case when p_birthday ~ '^\d{2}-\d{2}$' then p_birthday end)
+  insert into public.people (name, birthday, is_admin)
+    values (trim(p_name), case when p_birthday ~ '^\d{2}-\d{2}$' then p_birthday end,
+            not exists (select 1 from public.people))
     returning id into new_id;
   insert into public.pins (person_id, pin_hash) values (new_id, crypt(p_pin, gen_salt('bf')));
   return json_build_object('status', 'ok', 'id', new_id, 'key', private.new_session(new_id));
 end $$;
 
-create function public.sign_in(p_id uuid, p_pin text) returns json
+create function public.sign_in(p_id uuid, p_pin text, p_code text default null) returns json
 language plpgsql security definer set search_path = public as $$
-declare s text := private.auth(p_id, p_pin);
+declare s text;
 begin
+  if not private.code_ok(p_code) then return json_build_object('status', 'need_code'); end if;
+  s := private.auth(p_id, p_pin);
   if s <> 'ok' then return json_build_object('status', s); end if;
   return json_build_object('status', 'ok', 'key', private.new_session(p_id));
 end $$;
@@ -249,9 +299,60 @@ begin
   return json_build_object('status', 'ok');
 end $$;
 
-grant execute on function public.get_board(date)                                     to anon, authenticated;
-grant execute on function public.join_challenge(text, text, text)                    to anon, authenticated;
-grant execute on function public.sign_in(uuid, text)                                 to anon, authenticated;
+-- ---------- organizer tools ----------
+
+create or replace function public.admin_info(p_id uuid, p_key text) returns json
+language plpgsql security definer set search_path = public as $$
+declare s text := private.admin_ok(p_id, p_key);
+begin
+  if s <> 'ok' then return json_build_object('status', s); end if;
+  return json_build_object('status', 'ok', 'code', (select value from public.settings where key = 'group_code'));
+end $$;
+
+create or replace function public.admin_set_code(p_id uuid, p_key text, p_code text) returns json
+language plpgsql security definer set search_path = public as $$
+declare s text := private.admin_ok(p_id, p_key);
+begin
+  if s <> 'ok' then return json_build_object('status', s); end if;
+  if char_length(regexp_replace(coalesce(p_code, ''), '\s', '', 'g')) not between 6 and 40 then
+    return json_build_object('status', 'bad_code');
+  end if;
+  insert into public.settings (key, value) values ('group_code', trim(p_code))
+    on conflict (key) do update set value = excluded.value;
+  return json_build_object('status', 'ok');
+end $$;
+
+create or replace function public.admin_reset_pin(p_id uuid, p_key text, p_target uuid, p_pin text) returns json
+language plpgsql security definer set search_path = public, extensions as $$
+declare s text := private.admin_ok(p_id, p_key);
+begin
+  if s <> 'ok' then return json_build_object('status', s); end if;
+  if coalesce(p_pin, '') !~ '^\d{4}$' then return json_build_object('status', 'bad_pin_format'); end if;
+  update public.pins set pin_hash = crypt(p_pin, gen_salt('bf')), failed = 0, locked_until = null where person_id = p_target;
+  if not found then return json_build_object('status', 'no_user'); end if;
+  -- sign them out everywhere (except the organizer's own phone, if they reset themselves)
+  delete from public.sessions where person_id = p_target
+    and key_hash <> encode(digest(coalesce(p_key, ''), 'sha256'), 'hex');
+  return json_build_object('status', 'ok');
+end $$;
+
+create or replace function public.admin_remove(p_id uuid, p_key text, p_target uuid) returns json
+language plpgsql security definer set search_path = public as $$
+declare s text := private.admin_ok(p_id, p_key);
+begin
+  if s <> 'ok' then return json_build_object('status', s); end if;
+  if p_target = p_id then return json_build_object('status', 'bad_target'); end if;
+  delete from public.people where id = p_target;
+  return json_build_object('status', 'ok');
+end $$;
+
+grant execute on function public.get_board(date, text, uuid, text)                   to anon, authenticated;
+grant execute on function public.join_challenge(text, text, text, text)              to anon, authenticated;
+grant execute on function public.sign_in(uuid, text, text)                           to anon, authenticated;
+grant execute on function public.admin_info(uuid, text)                              to anon, authenticated;
+grant execute on function public.admin_set_code(uuid, text, text)                    to anon, authenticated;
+grant execute on function public.admin_reset_pin(uuid, text, uuid, text)             to anon, authenticated;
+grant execute on function public.admin_remove(uuid, text, uuid)                      to anon, authenticated;
 grant execute on function public.sign_out(uuid, text)                                to anon, authenticated;
 grant execute on function public.set_checkin(uuid, text, date, boolean)              to anon, authenticated;
 grant execute on function public.restart_count(uuid, text, date)                     to anon, authenticated;

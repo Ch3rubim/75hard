@@ -3,8 +3,10 @@
 -- Safe to run again: it replaces the functions and keeps existing data.
 --
 -- How access works: the web page can only call the functions at the bottom.
--- Nobody can read or change the tables directly, and every change needs the
--- person's 4-digit PIN. After 8 wrong PINs, that person is locked for 15 minutes.
+-- Nobody can read or change the tables directly. Signing in with the 4-digit PIN
+-- gives that phone a long random key, and every change needs that key. Wrong PINs
+-- lock new sign-ins (15 minutes after 8 wrong tries, doubling each time after that,
+-- up to a day) but never sign out a phone that's already in.
 
 create extension if not exists pgcrypto with schema extensions;
 create schema if not exists private;
@@ -57,13 +59,23 @@ create table if not exists public.cheers (
   check (from_id <> to_id)
 );
 
+-- A signed-in phone. Only a hash of its key is stored.
+create table if not exists public.sessions (
+  key_hash   text primary key,
+  person_id  uuid not null references public.people on delete cascade,
+  created_at timestamptz not null default now(),
+  last_used  timestamptz not null default now()
+);
+create index if not exists sessions_person on public.sessions (person_id);
+
 -- Lock the tables: row level security on, no policies, no grants.
 alter table public.people   enable row level security;
 alter table public.pins     enable row level security;
 alter table public.checkins enable row level security;
 alter table public.resets   enable row level security;
 alter table public.cheers   enable row level security;
-revoke all on public.people, public.pins, public.checkins, public.resets, public.cheers from anon, authenticated;
+alter table public.sessions enable row level security;
+revoke all on public.people, public.pins, public.checkins, public.resets, public.cheers, public.sessions from anon, authenticated;
 
 -- ---------- helpers (not reachable from the web) ----------
 
@@ -71,9 +83,10 @@ revoke all on public.people, public.pins, public.checkins, public.resets, public
 create or replace function private.local_today() returns date
 language sql stable as $$ select (now() at time zone 'America/Edmonton')::date $$;
 
+-- Checks a PIN. Wrong PINs add up; every 8th locks sign-in for 15 min, 30, 60 ... up to 24 h.
 create or replace function private.auth(p_id uuid, p_pin text) returns text
 language plpgsql security definer set search_path = public, extensions as $$
-declare r public.pins%rowtype;
+declare r public.pins%rowtype; n int;
 begin
   select * into r from public.pins where person_id = p_id for update;
   if not found then return 'no_user'; end if;
@@ -82,12 +95,32 @@ begin
     update public.pins set failed = 0, locked_until = null where person_id = p_id;
     return 'ok';
   end if;
-  if r.failed + 1 >= 8 then
-    update public.pins set failed = 0, locked_until = now() + interval '15 minutes' where person_id = p_id;
-  else
-    update public.pins set failed = r.failed + 1 where person_id = p_id;
-  end if;
+  n := r.failed + 1;
+  update public.pins set failed = n,
+    locked_until = case when n % 8 = 0
+      then now() + least(interval '24 hours', interval '15 minutes' * power(2, n / 8 - 1)) end
+  where person_id = p_id;
   return 'bad_pin';
+end $$;
+
+-- Makes a new key for a phone and returns it. Keeps each person's 10 newest phones.
+create or replace function private.new_session(p_id uuid) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare k text := encode(gen_random_bytes(32), 'hex');
+begin
+  insert into public.sessions (key_hash, person_id) values (encode(digest(k, 'sha256'), 'hex'), p_id);
+  delete from public.sessions where person_id = p_id and key_hash not in (
+    select key_hash from public.sessions where person_id = p_id order by last_used desc limit 10);
+  return k;
+end $$;
+
+create or replace function private.session_ok(p_id uuid, p_key text) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  update public.sessions set last_used = now()
+    where key_hash = encode(digest(coalesce(p_key, ''), 'sha256'), 'hex') and person_id = p_id;
+  if found then return 'ok'; end if;
+  return 'signed_out';
 end $$;
 
 revoke all on schema private from public, anon, authenticated;
@@ -95,13 +128,23 @@ revoke all on all functions in schema private from public, anon, authenticated;
 
 -- ---------- functions the web page calls ----------
 
+-- Older versions took the PIN on every change; those are replaced by key-based ones.
+drop function if exists public.set_checkin(uuid, text, date, boolean);
+drop function if exists public.restart_count(uuid, text, date);
+drop function if exists public.send_cheer(uuid, text, uuid, date);
+drop function if exists public.save_plan(uuid, text, text, text, text, text, text);
+drop function if exists public.save_plan(uuid, text, text, text, text, text, text, text);
+drop function if exists public.sign_in(uuid, text);
+drop function if exists public.join_challenge(text, text, text);
+
 create or replace function public.get_board(p_since date) returns json
 language sql stable security definer set search_path = public as $$
   select json_build_object(
     'people', coalesce((
       select json_agg(json_build_object(
         'id', id, 'name', name, 'birthday', birthday, 'diet', diet,
-        'mods', mods, 'encourage', encourage, 'reading', reading, 'extras', extras
+        'mods', mods, 'encourage', encourage, 'reading', reading, 'extras', extras,
+        'joined', (created_at at time zone 'America/Edmonton')::date
       ) order by lower(name)) from public.people), '[]'::json),
     'checkins', coalesce((
       select json_agg(json_build_array(person_id, day)) from public.checkins where day >= p_since), '[]'::json),
@@ -113,7 +156,7 @@ language sql stable security definer set search_path = public as $$
   )
 $$;
 
-create or replace function public.join_challenge(p_name text, p_pin text, p_birthday text) returns json
+create function public.join_challenge(p_name text, p_pin text, p_birthday text) returns json
 language plpgsql security definer set search_path = public, extensions as $$
 declare new_id uuid;
 begin
@@ -126,18 +169,27 @@ begin
     values (trim(p_name), case when p_birthday ~ '^\d{2}-\d{2}$' then p_birthday end)
     returning id into new_id;
   insert into public.pins (person_id, pin_hash) values (new_id, crypt(p_pin, gen_salt('bf')));
-  return json_build_object('status', 'ok', 'id', new_id);
+  return json_build_object('status', 'ok', 'id', new_id, 'key', private.new_session(new_id));
 end $$;
 
-create or replace function public.sign_in(p_id uuid, p_pin text) returns json
-language plpgsql security definer set search_path = public as $$
-begin
-  return json_build_object('status', private.auth(p_id, p_pin));
-end $$;
-
-create or replace function public.set_checkin(p_id uuid, p_pin text, p_day date, p_done boolean) returns json
+create function public.sign_in(p_id uuid, p_pin text) returns json
 language plpgsql security definer set search_path = public as $$
 declare s text := private.auth(p_id, p_pin);
+begin
+  if s <> 'ok' then return json_build_object('status', s); end if;
+  return json_build_object('status', 'ok', 'key', private.new_session(p_id));
+end $$;
+
+create or replace function public.sign_out(p_id uuid, p_key text) returns json
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  delete from public.sessions where person_id = p_id and key_hash = encode(digest(coalesce(p_key, ''), 'sha256'), 'hex');
+  return json_build_object('status', 'ok');
+end $$;
+
+create function public.set_checkin(p_id uuid, p_key text, p_day date, p_done boolean) returns json
+language plpgsql security definer set search_path = public as $$
+declare s text := private.session_ok(p_id, p_key);
 begin
   if s <> 'ok' then return json_build_object('status', s); end if;
   if p_day not between private.local_today() - 2 and private.local_today() + 1 then
@@ -151,9 +203,9 @@ begin
   return json_build_object('status', 'ok');
 end $$;
 
-create or replace function public.restart_count(p_id uuid, p_pin text, p_day date) returns json
+create function public.restart_count(p_id uuid, p_key text, p_day date) returns json
 language plpgsql security definer set search_path = public as $$
-declare s text := private.auth(p_id, p_pin);
+declare s text := private.session_ok(p_id, p_key);
 begin
   if s <> 'ok' then return json_build_object('status', s); end if;
   if p_day not between private.local_today() - 2 and private.local_today() + 1 then
@@ -164,9 +216,9 @@ begin
   return json_build_object('status', 'ok');
 end $$;
 
-create or replace function public.send_cheer(p_id uuid, p_pin text, p_to uuid, p_day date) returns json
+create function public.send_cheer(p_id uuid, p_key text, p_to uuid, p_day date) returns json
 language plpgsql security definer set search_path = public as $$
-declare s text := private.auth(p_id, p_pin);
+declare s text := private.session_ok(p_id, p_key);
 begin
   if s <> 'ok' then return json_build_object('status', s); end if;
   if p_to = p_id or not exists (select 1 from public.people where id = p_to) then
@@ -179,12 +231,11 @@ begin
   return json_build_object('status', 'ok');
 end $$;
 
-drop function if exists public.save_plan(uuid, text, text, text, text, text, text);
-create or replace function public.save_plan(
-  p_id uuid, p_pin text, p_birthday text, p_diet text, p_mods text, p_encourage text, p_reading text, p_extras text
+create function public.save_plan(
+  p_id uuid, p_key text, p_birthday text, p_diet text, p_mods text, p_encourage text, p_reading text, p_extras text
 ) returns json
 language plpgsql security definer set search_path = public as $$
-declare s text := private.auth(p_id, p_pin);
+declare s text := private.session_ok(p_id, p_key);
 begin
   if s <> 'ok' then return json_build_object('status', s); end if;
   update public.people set
@@ -198,10 +249,11 @@ begin
   return json_build_object('status', 'ok');
 end $$;
 
-grant execute on function public.get_board(date)                                   to anon, authenticated;
-grant execute on function public.join_challenge(text, text, text)                  to anon, authenticated;
-grant execute on function public.sign_in(uuid, text)                               to anon, authenticated;
-grant execute on function public.set_checkin(uuid, text, date, boolean)            to anon, authenticated;
-grant execute on function public.restart_count(uuid, text, date)                   to anon, authenticated;
-grant execute on function public.send_cheer(uuid, text, uuid, date)              to anon, authenticated;
+grant execute on function public.get_board(date)                                     to anon, authenticated;
+grant execute on function public.join_challenge(text, text, text)                    to anon, authenticated;
+grant execute on function public.sign_in(uuid, text)                                 to anon, authenticated;
+grant execute on function public.sign_out(uuid, text)                                to anon, authenticated;
+grant execute on function public.set_checkin(uuid, text, date, boolean)              to anon, authenticated;
+grant execute on function public.restart_count(uuid, text, date)                     to anon, authenticated;
+grant execute on function public.send_cheer(uuid, text, uuid, date)                  to anon, authenticated;
 grant execute on function public.save_plan(uuid, text, text, text, text, text, text, text) to anon, authenticated;

@@ -653,7 +653,7 @@
       h('header', { class: 'login-head' },
         h('p', { class: 'mark', 'aria-hidden': 'true' }, '75'),
         h('h1', {}, L.step === 'join' ? 'Join the group' : 'Who’s checking in?'),
-        L.step === 'pick' ? h('p', { class: 'muted' }, `Jan 1 to Mar 16. ${state.people.length ? state.people.length + ' people in.' : ''}`) : null));
+        L.step === 'pick' ? h('p', { class: 'muted' }, `Jan 1 to Mar 16. ${state.people.length ? state.people.length + (state.people.length === 1 ? ' person in.' : ' people in.') : ''}`) : null));
 
     if (!state.loaded) {
       wrap.append(state.loadError ? errorBox(state.loadError) : h('p', { class: 'muted' }, 'Loading the group…'));
@@ -1255,7 +1255,7 @@
           h('p', { class: 'muted' }, phase.key === 'soft' ? `75 Soft, day ${groupDay(t, phase)} of ${phase.length}` : `Group day ${groupDay(t, phase)} of ${phase.length}`),
           countdown ? h('p', { class: 'countdown' }, countdown) : null,
           h('p', { class: 'muted' }, 'Tap 🔥 to cheer someone on.')))
-      : h('section', { class: 'group-meta pad-top' }, h('h1', {}, 'The group'), h('p', { class: 'muted' }, `${total} people in.`));
+      : h('section', { class: 'group-meta pad-top' }, h('h1', {}, 'The group'), h('p', { class: 'muted' }, `${total} ${total === 1 ? 'person' : 'people'} in.`));
 
     const section = (title, list) => list.length ? h('section', { class: 'plist' },
       h('h2', {}, title, h('span', { class: 'count' }, list.length)),

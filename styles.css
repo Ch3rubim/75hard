@@ -577,3 +577,15 @@ dialog#sheet::backdrop { animation: fadeIn .25s; }
 .org-people .pname { flex: 1; min-width: 0; }
 .small-btn { min-height: 40px; padding: 6px 12px; font-size: .85rem; border-radius: 12px; }
 .danger-text { color: var(--alarm); }
+
+/* ---------- even line breaks ---------- */
+/* headings split into balanced lines; paragraphs avoid a lone last word */
+h1, h2, h3, .closing, .milestone, .all-done, .big-label, .hero-caption { text-wrap: balance; }
+p, li, blockquote, .task-sub, .sub { text-wrap: pretty; }
+
+/* rules: a slimmer number column leaves more room for the words */
+.rule { gap: 12px; padding: 14px 16px 14px 14px; align-items: baseline; }
+.rule-n { width: auto; min-width: .9em; font-size: 1.5rem; text-align: center; }
+.rule .muted { line-height: 1.45; }
+.prose .card p { line-height: 1.5; }
+.prose ul { padding-left: 1.1em; }

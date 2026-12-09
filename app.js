@@ -1460,7 +1460,7 @@
         h('p', {}, 'Restart at Day 1. Own it in the chat and keep going with the group. We still finish together.')),
       h('section', { class: 'card' }, h('h2', {}, 'Change your plan'),
         h('p', {}, 'You’re free to. Write it in My plan and tell the group, so we can keep you accountable. You can also add your own extra rules there, like no social media.')),
-      h('section', { class: 'card' }, h('h2', {}, '75 Soft warm-up in December'),
+      h('section', { class: 'card' }, h('h2', {}, '75 Soft in December'),
         h('ul', {},
           h('li', {}, 'Eat clean-ish'),
           h('li', {}, 'One 45-minute workout a day, one rest day a week'),

@@ -78,6 +78,8 @@
     board: (since, me) => Supa.call('get_board', { p_since: since, p_code: groupCode() || null, p_id: me && me.key ? me.id : null, p_key: me && me.key ? me.key : null }),
     join: (name, pin, birthday) => Supa.call('join_challenge', { p_name: name, p_pin: pin, p_birthday: birthday || '', p_code: groupCode() || null }),
     signIn: (id, pin) => Supa.call('sign_in', { p_id: id, p_pin: pin, p_code: groupCode() || null }),
+    savePush: (id, key, sub) => Supa.call('save_push', { p_id: id, p_key: key, p_sub: sub }),
+    deletePush: (id, key, endpoint) => Supa.call('delete_push', { p_id: id, p_key: key, p_endpoint: endpoint }),
     adminInfo: (id, key) => Supa.call('admin_info', { p_id: id, p_key: key }),
     adminSetCode: (id, key, code) => Supa.call('admin_set_code', { p_id: id, p_key: key, p_code: code }),
     adminResetPin: (id, key, target, pin) => Supa.call('admin_reset_pin', { p_id: id, p_key: key, p_target: target, p_pin: pin }),
@@ -200,6 +202,8 @@
         Object.assign(person, { birthday: p.birthday || '', diet: p.diet, mods: p.mods, encourage: p.encourage, reading: p.reading, extras: p.extras });
         save(db); return wait({ status: 'ok' });
       },
+      savePush: (id, key) => { const db = load(); return wait({ status: auth(db, id, key) }); },
+      deletePush: (id, key) => { const db = load(); return wait({ status: auth(db, id, key) }); },
       adminInfo: (id, key) => { const db = load(); const s = adminOk(db, id, key); return wait(s === 'ok' ? { status: 'ok', code: db.code || null } : { status: s }); },
       adminSetCode: (id, key, code) => {
         const db = load(); const s = adminOk(db, id, key);
@@ -562,6 +566,62 @@
     }
   }
 
+  // ---------- notifications ----------
+  const PUSH_DISMISS_KEY = 'hard75.pushDismissed';
+  const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && !!C.VAPID_PUBLIC_KEY;
+  const swReady = pushSupported() ? navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).catch(() => null) : Promise.resolve(null);
+  // on | off | blocked | needs-install (iPhone not on the home screen) | unsupported
+  async function pushStatus() {
+    if (isIOS() && !isStandalone()) return 'needs-install';
+    if (!pushSupported()) return 'unsupported';
+    if (Notification.permission === 'denied') return 'blocked';
+    const reg = await swReady;
+    if (!reg) return 'unsupported';
+    const sub = await reg.pushManager.getSubscription();
+    return sub && Notification.permission === 'granted' ? 'on' : 'off';
+  }
+  const b64ToBytes = b64 => {
+    const s = atob((b64 + '='.repeat((4 - b64.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/'));
+    return Uint8Array.from(s, c => c.charCodeAt(0));
+  };
+  async function turnOnPush() {
+    const me = state.me;
+    if (!me) return;
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { state.push = perm === 'denied' ? 'blocked' : 'off'; render(); return; }
+    const reg = await swReady;
+    try {
+      const sub = (await reg.pushManager.getSubscription()) ||
+        await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(C.VAPID_PUBLIC_KEY) });
+      if (await write(() => api.savePush(me.id, me.key, sub.toJSON()))) {
+        state.push = 'on';
+        toast('Notifications are on. You’ll get a 9pm nudge and cheers.');
+        render();
+      }
+    } catch (e) { toast('Couldn’t turn on notifications on this phone.'); }
+  }
+  async function turnOffPush(quiet, who) {
+    const me = who || state.me;
+    const reg = await swReady;
+    const sub = reg && await reg.pushManager.getSubscription();
+    if (sub) {
+      if (me && me.key) await api.deletePush(me.id, me.key, sub.endpoint).catch(() => {});
+      await sub.unsubscribe().catch(() => {});
+    }
+    state.push = 'off';
+    if (!quiet) { toast('Notifications are off on this phone.'); render(); }
+  }
+  // Re-check once per load; a phone that's on re-sends its subscription in case it changed.
+  async function syncPush() {
+    state.push = await pushStatus();
+    if (state.push === 'on' && state.me && state.me.key) {
+      const reg = await swReady;
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) api.savePush(state.me.id, state.me.key, sub.toJSON()).catch(() => {});
+    }
+    render();
+  }
+
   // ---------- milestones ----------
   const MILESTONES = {
     soft: { 7: 'One week in.', 14: 'Two weeks of soft December.', 31: 'Soft December done. Jan 1, it gets real.' },
@@ -669,7 +729,7 @@
         const r = await run(() => api.signIn(p.id, pin));
         if (!r) return;
         if (r.status === 'need_code') { state.needCode = true; render(); return; }
-        if (r.status === 'ok') { saveMe({ id: p.id, key: r.key }); state.tab = 'today'; L.step = 'pick'; L.error = ''; render(); }
+        if (r.status === 'ok') { saveMe({ id: p.id, key: r.key }); state.tab = 'today'; L.step = 'pick'; L.error = ''; render(); syncPush(); }
         else { L.error = statusText(r.status); state.fx.pinError = true; render(); }
       }, () => { L.step = 'pick'; L.error = ''; render(); }));
       return wrap;
@@ -897,7 +957,7 @@
           h('button', { class: 'btn glass', disabled: state.busy, onclick: () => restartSheet(me, t, phase, open) }, 'No, I missed it'))));
     }
 
-    add(reminderCard(), installCard(), planNudge(me, t), grid(me.id, t, phase),
+    add(notifyCard(), installCard(), planNudge(me, t), grid(me.id, t, phase),
       h('button', { class: 'btn link center', onclick: () => restartSheet(me, t, phase) }, 'I missed a day'));
     return box;
   }
@@ -1059,6 +1119,23 @@
     return h('div', { class: 'card' },
       h('p', {}, `Post your diet, changes to the rules and how we can encourage you${due}.`),
       h('button', { class: 'btn glass', onclick: () => { state.tab = 'plan'; render(); window.scrollTo(0, 0); } }, 'Write my plan'));
+  }
+
+  function notifyCard() {
+    const st = state.push;
+    if (st === 'unsupported') return reminderCard();
+    if (!st || st === 'on' || st === 'blocked' || localStorage.getItem(PUSH_DISMISS_KEY)) return null;
+    const hide = () => { localStorage.setItem(PUSH_DISMISS_KEY, '1'); render(); };
+    if (st === 'needs-install') {
+      return h('div', { class: 'card reminder' },
+        h('p', {}, h('strong', {}, 'Want notifications? '), 'On iPhone, add 75 Hard to your home screen first: open this page in Safari, tap Share, then Add to Home Screen. Open it from there and turn them on.'),
+        h('button', { class: 'btn link', onclick: hide }, 'Hide this'));
+    }
+    return h('div', { class: 'card reminder' },
+      h('p', {}, h('strong', {}, 'Turn on notifications. '), 'A 9pm nudge if you haven’t checked in, and a ping when someone cheers you on.'),
+      h('div', { class: 'row-2' },
+        h('button', { class: 'btn primary', onclick: turnOnPush }, 'Turn on'),
+        h('button', { class: 'btn link', onclick: hide }, 'No thanks')));
   }
 
   // A daily 9pm calendar event until the dinner. reminder.ics opens the phone's own calendar.
@@ -1369,6 +1446,7 @@
       me.admin ? organizerTools(me) : null,
       h('section', { class: 'account' },
         h('h2', {}, 'This phone'),
+        notifyControls(),
         h('a', { class: 'btn glass', href: 'reminder.ics' }, 'Add a 9pm reminder to my calendar'),
         h('p', { class: 'muted' }, isIOS()
           ? 'To put the app on your home screen, open it in Safari, tap Share, then Add to Home Screen.'
@@ -1377,10 +1455,25 @@
           class: 'btn glass', onclick: () => {
             if (!confirm('Sign out on this phone? You’ll need your PIN to get back in.')) return;
             const { id, key } = state.me;
-            if (key) api.signOut(id, key).catch(() => {});
+            turnOffPush(true, { id, key }).finally(() => { if (key) api.signOut(id, key).catch(() => {}); });
             saveMe(null); state.drafts = {}; render();
           },
         }, 'Sign out')));
+  }
+
+  function notifyControls() {
+    const st = state.push;
+    const text = {
+      on: 'Notifications are on: a 9pm nudge if you haven’t checked in, and cheers.',
+      off: 'Get a 9pm nudge if you haven’t checked in, and a ping when someone cheers you on.',
+      blocked: 'Notifications are blocked for this site. Allow them in your phone’s settings, then come back.',
+      'needs-install': 'On iPhone, notifications work once 75 Hard is on your home screen. Add it, open it from there, and turn them on.',
+      unsupported: 'This browser can’t show notifications. The calendar reminder below works everywhere.',
+    }[st] || 'Checking notifications…';
+    return h('div', { class: 'notify-controls' },
+      h('p', { class: 'muted' }, text),
+      st === 'off' ? h('button', { class: 'btn primary', onclick: turnOnPush }, 'Turn on notifications') : null,
+      st === 'on' ? h('button', { class: 'btn glass', onclick: () => turnOffPush() }, 'Turn off notifications') : null);
   }
 
   // ----- organizer -----
@@ -1477,5 +1570,5 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh({ quiet: true }); });
   setInterval(() => { if (!document.hidden && !state.busy) refresh({ quiet: true }); }, 60000);
   render();
-  refresh();
+  refresh().then(syncPush);
 })();

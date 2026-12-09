@@ -72,6 +72,16 @@ create table if not exists public.settings (
   value text not null
 );
 
+-- Phones that turned on notifications (a browser push subscription each).
+create table if not exists public.push_subs (
+  endpoint   text primary key,
+  person_id  uuid not null references public.people on delete cascade,
+  sub        jsonb not null,
+  created_at timestamptz not null default now()
+);
+-- Cheers get a notification once.
+alter table public.cheers add column if not exists notified boolean not null default false;
+
 -- A signed-in phone. Only a hash of its key is stored.
 create table if not exists public.sessions (
   key_hash   text primary key,
@@ -89,7 +99,8 @@ alter table public.resets   enable row level security;
 alter table public.cheers   enable row level security;
 alter table public.sessions enable row level security;
 alter table public.settings enable row level security;
-revoke all on public.people, public.pins, public.checkins, public.resets, public.cheers, public.sessions, public.settings from anon, authenticated;
+alter table public.push_subs enable row level security;
+revoke all on public.people, public.pins, public.checkins, public.resets, public.cheers, public.sessions, public.settings, public.push_subs from anon, authenticated;
 
 -- ---------- helpers (not reachable from the web) ----------
 
@@ -158,6 +169,14 @@ begin
   if not exists (select 1 from public.people where id = p_id and is_admin) then return 'not_admin'; end if;
   return 'ok';
 end $$;
+
+-- The notification sender proves itself with a secret; only its SHA-256 hash is stored
+-- (settings key 'push_secret_hash'), and the secret itself lives in GitHub's secret storage.
+create or replace function private.sender_ok(p_secret text) returns boolean
+language sql stable security definer set search_path = public, extensions as $$
+  select exists (select 1 from public.settings where key = 'push_secret_hash'
+                 and value = encode(digest(coalesce(p_secret, ''), 'sha256'), 'hex'))
+$$;
 
 revoke all on schema private from public, anon, authenticated;
 revoke all on all functions in schema private from public, anon, authenticated;
@@ -299,6 +318,70 @@ begin
   return json_build_object('status', 'ok');
 end $$;
 
+-- ---------- notifications ----------
+
+create or replace function public.save_push(p_id uuid, p_key text, p_sub jsonb) returns json
+language plpgsql security definer set search_path = public as $$
+declare s text := private.session_ok(p_id, p_key);
+begin
+  if s <> 'ok' then return json_build_object('status', s); end if;
+  if coalesce(p_sub->>'endpoint', '') !~ '^https://' then return json_build_object('status', 'bad_sub'); end if;
+  insert into public.push_subs (endpoint, person_id, sub) values (p_sub->>'endpoint', p_id, p_sub)
+    on conflict (endpoint) do update set person_id = excluded.person_id, sub = excluded.sub;
+  return json_build_object('status', 'ok');
+end $$;
+
+create or replace function public.delete_push(p_id uuid, p_key text, p_endpoint text) returns json
+language plpgsql security definer set search_path = public as $$
+declare s text := private.session_ok(p_id, p_key);
+begin
+  if s <> 'ok' then return json_build_object('status', s); end if;
+  delete from public.push_subs where endpoint = p_endpoint and person_id = p_id;
+  return json_build_object('status', 'ok');
+end $$;
+
+-- For the sender only. 'reminder': people not checked in today, once per day.
+-- 'cheers': cheers from today not yet notified, grouped per person, then marked as sent.
+create or replace function public.push_jobs(p_secret text, p_kind text) returns json
+language plpgsql security definer set search_path = public as $$
+declare d date := private.local_today(); out json;
+begin
+  if not private.sender_ok(p_secret) then return json_build_object('status', 'denied'); end if;
+  if p_kind = 'reminder' then
+    if exists (select 1 from public.settings where key = 'last_reminder' and value = d::text) then
+      return json_build_object('status', 'ok', 'jobs', '[]'::json);
+    end if;
+    insert into public.settings (key, value) values ('last_reminder', d::text)
+      on conflict (key) do update set value = excluded.value;
+    select coalesce(json_agg(json_build_object('sub', s.sub, 'name', p.name)), '[]'::json) into out
+      from public.push_subs s join public.people p on p.id = s.person_id
+      where not exists (select 1 from public.checkins c where c.person_id = p.id and c.day = d)
+        and not exists (select 1 from public.resets r where r.person_id = p.id and r.day = d);
+    return json_build_object('status', 'ok', 'jobs', out);
+  elsif p_kind = 'cheers' then
+    with fresh as (
+      update public.cheers set notified = true
+        where not notified and day >= d - 1
+        returning from_id, to_id
+    ), per_person as (
+      select f.to_id, json_agg(distinct p.name) as names from fresh f join public.people p on p.id = f.from_id group by f.to_id
+    )
+    select coalesce(json_agg(json_build_object('sub', s.sub, 'names', pp.names)), '[]'::json) into out
+      from per_person pp join public.push_subs s on s.person_id = pp.to_id;
+    return json_build_object('status', 'ok', 'jobs', out);
+  end if;
+  return json_build_object('status', 'bad_kind');
+end $$;
+
+-- The sender reports subscriptions the browser says are gone.
+create or replace function public.push_gone(p_secret text, p_endpoint text) returns json
+language plpgsql security definer set search_path = public as $$
+begin
+  if not private.sender_ok(p_secret) then return json_build_object('status', 'denied'); end if;
+  delete from public.push_subs where endpoint = p_endpoint;
+  return json_build_object('status', 'ok');
+end $$;
+
 -- ---------- organizer tools ----------
 
 create or replace function public.admin_info(p_id uuid, p_key text) returns json
@@ -349,6 +432,10 @@ end $$;
 grant execute on function public.get_board(date, text, uuid, text)                   to anon, authenticated;
 grant execute on function public.join_challenge(text, text, text, text)              to anon, authenticated;
 grant execute on function public.sign_in(uuid, text, text)                           to anon, authenticated;
+grant execute on function public.save_push(uuid, text, jsonb)                        to anon, authenticated;
+grant execute on function public.delete_push(uuid, text, text)                       to anon, authenticated;
+grant execute on function public.push_jobs(text, text)                               to anon, authenticated;
+grant execute on function public.push_gone(text, text)                               to anon, authenticated;
 grant execute on function public.admin_info(uuid, text)                              to anon, authenticated;
 grant execute on function public.admin_set_code(uuid, text, text)                    to anon, authenticated;
 grant execute on function public.admin_reset_pin(uuid, text, uuid, text)             to anon, authenticated;

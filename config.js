@@ -3,6 +3,7 @@
 window.APP_CONFIG = {
   SUPABASE_URL: "https://yszqhosnnjvfiwbjqjim.supabase.co",
   SUPABASE_ANON_KEY: "sb_publishable_VbsZJ9090DbKvtY2q0dwvg_94N8ikZf", // publishable key: safe to be public
+  VAPID_PUBLIC_KEY: "BBeQUA1RV_dLfaNXfU0PMTmgOZej3x0zV0TeXBrgYoaZYahl6aRtzRaC5CRV09XDtDYSt64R0gIvrTIYsCYbIL0", // notifications: public half of the sending key
 
   SOFT_START: "2026-12-01", // optional 75 Soft warm-up
   SOFT_END:   "2026-12-31",

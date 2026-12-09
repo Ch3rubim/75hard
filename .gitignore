@@ -1,0 +1,15 @@
+# never publish secrets or local junk
+.env
+.env.*
+*.local
+node_modules/
+.DS_Store
+Thumbs.db
+
+# Claude Code files stay local
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+
+# private admin notes
+ADMIN.md

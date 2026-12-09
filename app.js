@@ -1,0 +1,1093 @@
+(() => {
+  'use strict';
+
+  const C = window.APP_CONFIG || {};
+  const DEMO = !C.SUPABASE_URL || !C.SUPABASE_ANON_KEY;
+  const ME_KEY = 'hard75.me';
+  const INSTALL_KEY = 'hard75.installDismissed';
+  const ROLLOVER_HOUR = 3; // a 12:30am check-in still counts for the day before
+
+  // ---------- dates (all 'YYYY-MM-DD' in the phone's local time) ----------
+  const DAY_MS = 86400000;
+  const pad = n => String(n).padStart(2, '0');
+  const dnum = s => { const [y, m, d] = s.split('-').map(Number); return Math.round(Date.UTC(y, m - 1, d) / DAY_MS); };
+  const dstr = n => new Date(n * DAY_MS).toISOString().slice(0, 10);
+  const addDays = (s, k) => dstr(dnum(s) + k);
+  const diffDays = (a, b) => dnum(a) - dnum(b);
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const fmtDate = s => `${MONTHS[Number(s.slice(5, 7)) - 1].slice(0, 3)} ${Number(s.slice(8))}`;
+  const weekday = s => WEEKDAYS[new Date(dnum(s) * DAY_MS).getUTCDay()];
+  const fmtLong = s => `${weekday(s)}, ${MONTHS[Number(s.slice(5, 7)) - 1]} ${Number(s.slice(8))}`;
+  const fmtBirthday = b => b ? `${MONTHS[Number(b.slice(0, 2)) - 1]} ${Number(b.slice(3))}` : '';
+
+  function today() {
+    if (DEMO) {
+      const q = new URLSearchParams(location.search).get('today');
+      if (q && /^\d{4}-\d{2}-\d{2}$/.test(q)) return q;
+    }
+    const d = new Date(Date.now() - ROLLOVER_HOUR * 3600000);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function phaseOf(d) {
+    const soft = { key: 'soft', name: '75 Soft', start: C.SOFT_START, end: C.SOFT_END };
+    const hard = { key: 'hard', name: '75 Hard', start: C.HARD_START, end: C.HARD_END };
+    let p;
+    if (C.SOFT_START && d < C.SOFT_START) p = { ...soft, key: 'pre' };
+    else if (C.SOFT_START && d <= C.SOFT_END) p = soft;
+    else if (d < C.HARD_START) p = { ...hard, key: 'pre' };
+    else if (d <= C.HARD_END) p = hard;
+    else p = { ...hard, key: 'after' };
+    p.length = diffDays(p.end, p.start) + 1;
+    return p;
+  }
+
+  // ---------- backends ----------
+  const Supa = {
+    async call(fn, args) {
+      const key = C.SUPABASE_ANON_KEY;
+      const headers = { 'Content-Type': 'application/json', apikey: key };
+      if (key.startsWith('eyJ')) headers.Authorization = 'Bearer ' + key;
+      const res = await fetch(C.SUPABASE_URL.replace(/\/$/, '') + '/rest/v1/rpc/' + fn, {
+        method: 'POST', headers, body: JSON.stringify(args || {}),
+      });
+      if (!res.ok) throw new Error(`The server answered ${res.status}. Check your connection and try again.`);
+      return res.json();
+    },
+    board: since => Supa.call('get_board', { p_since: since }),
+    join: (name, pin, birthday) => Supa.call('join_challenge', { p_name: name, p_pin: pin, p_birthday: birthday || '' }),
+    signIn: (id, pin) => Supa.call('sign_in', { p_id: id, p_pin: pin }),
+    setDone: (id, pin, day, done) => Supa.call('set_checkin', { p_id: id, p_pin: pin, p_day: day, p_done: done }),
+    restart: (id, pin, day) => Supa.call('restart_count', { p_id: id, p_pin: pin, p_day: day }),
+    cheer: (id, pin, to, day) => Supa.call('send_cheer', { p_id: id, p_pin: pin, p_to: to, p_day: day }),
+    savePlan: (id, pin, p) => Supa.call('save_plan', {
+      p_id: id, p_pin: pin, p_birthday: p.birthday || '', p_diet: p.diet, p_mods: p.mods,
+      p_encourage: p.encourage, p_reading: p.reading, p_extras: p.extras,
+    }),
+  };
+
+  // Demo mode: same calls, stored in this browser. Sample people use PIN 0000.
+  const Demo = (() => {
+    const KEY = 'hard75.demo.v2';
+    const load = () => {
+      let db = null;
+      try { db = JSON.parse(localStorage.getItem(KEY)); } catch { db = null; }
+      if (!db) { db = seed(); save(db); }
+      return db;
+    };
+    const save = db => localStorage.setItem(KEY, JSON.stringify(db));
+    const rand = (i, d, salt) => ((dnum(d) * 9301 + (i + 1) * 49297 + salt * 233) % 233280) / 233280;
+    function seed() {
+      const names = ['Avery', 'Jordan', 'Sam', 'Taylor', 'Morgan', 'Riley', 'Casey', 'Quinn', 'Noah', 'Ellie'];
+      const t = today();
+      const db = { people: [], pins: {}, checkins: [], resets: [], cheers: [] };
+      names.forEach((name, i) => {
+        const id = 'demo-' + i;
+        db.people.push({
+          id, name, birthday: i === 2 ? t.slice(5) : '',
+          diet: i % 3 ? 'No sugar, no takeout. Meal prep on Sundays.' : '',
+          mods: i === 1 ? 'One 90-minute session on work days.' : '',
+          encourage: i % 3 ? 'Ask me if I got my outdoor workout in.' : '',
+          reading: i % 2 ? 'Mere Christianity' : 'Bible in a year',
+          extras: ['No social media', '', 'No caffeine\nCold shower', '', 'Sober-minded'][i % 5],
+        });
+        db.pins[id] = '0000';
+        const reliability = 0.98 - i * 0.025;
+        for (let d = C.SOFT_START; d < t; d = addDays(d, 1)) {
+          if (rand(i, d, 1) < reliability) db.checkins.push([id, d]);
+          else db.resets.push([id, d]);
+        }
+        if (rand(i, t, 2) < 0.6) db.checkins.push([id, t]);
+      });
+      names.forEach((_, i) => names.forEach((__, k) => {
+        if (i !== k && rand(i * 7 + k, t, 3) < 0.18) db.cheers.push(['demo-' + i, 'demo-' + k, t]);
+      }));
+      return db;
+    }
+    const auth = (db, id, pin) => !db.pins[id] ? 'no_user' : db.pins[id] === pin ? 'ok' : 'bad_pin';
+    const wait = v => new Promise(r => setTimeout(() => r(v), 120));
+    return {
+      board: since => {
+        const db = load();
+        return wait({
+          people: [...db.people].sort((a, b) => a.name.localeCompare(b.name)),
+          checkins: db.checkins.filter(c => c[1] >= since),
+          resets: db.resets.filter(c => c[1] >= since),
+          cheers: db.cheers.filter(c => c[2] >= addDays(today(), -2)),
+        });
+      },
+      join: (name, pin, birthday) => {
+        const db = load();
+        if (db.people.some(p => p.name.trim().toLowerCase() === name.trim().toLowerCase())) return wait({ status: 'name_taken' });
+        const id = 'demo-' + Date.now();
+        db.people.push({ id, name: name.trim(), birthday: birthday || '', diet: '', mods: '', encourage: '', reading: '', extras: '' });
+        db.pins[id] = pin;
+        // a couple of friendly cheers so the demo shows what they look like
+        db.cheers.push(['demo-0', id, today()], ['demo-5', id, today()]);
+        save(db);
+        return wait({ status: 'ok', id });
+      },
+      signIn: (id, pin) => wait({ status: auth(load(), id, pin) }),
+      setDone: (id, pin, day, done) => {
+        const db = load(); const s = auth(db, id, pin);
+        if (s !== 'ok') return wait({ status: s });
+        db.checkins = db.checkins.filter(c => !(c[0] === id && c[1] === day));
+        if (done) db.checkins.push([id, day]);
+        save(db); return wait({ status: 'ok' });
+      },
+      restart: (id, pin, day) => {
+        const db = load(); const s = auth(db, id, pin);
+        if (s !== 'ok') return wait({ status: s });
+        db.checkins = db.checkins.filter(c => !(c[0] === id && c[1] === day));
+        if (!db.resets.some(r => r[0] === id && r[1] === day)) db.resets.push([id, day]);
+        save(db); return wait({ status: 'ok' });
+      },
+      cheer: (id, pin, to, day) => {
+        const db = load(); const s = auth(db, id, pin);
+        if (s !== 'ok') return wait({ status: s });
+        if (to === id) return wait({ status: 'bad_target' });
+        if (!db.cheers.some(c => c[0] === id && c[1] === to && c[2] === day)) db.cheers.push([id, to, day]);
+        save(db); return wait({ status: 'ok' });
+      },
+      savePlan: (id, pin, p) => {
+        const db = load(); const s = auth(db, id, pin);
+        if (s !== 'ok') return wait({ status: s });
+        const person = db.people.find(x => x.id === id);
+        Object.assign(person, { birthday: p.birthday || '', diet: p.diet, mods: p.mods, encourage: p.encourage, reading: p.reading, extras: p.extras });
+        save(db); return wait({ status: 'ok' });
+      },
+    };
+  })();
+
+  const api = DEMO ? Demo : Supa;
+
+  const STATUS_TEXT = {
+    bad_pin: "That PIN doesn't match. Try again.",
+    locked: 'Too many wrong PINs. Wait 15 minutes, then try again.',
+    no_user: "That name isn't in the group anymore. Pick your name again.",
+    name_taken: 'Someone already joined with that name. Add your last initial.',
+    bad_pin_format: 'Your PIN needs exactly 4 digits.',
+    bad_name: 'Type your name to join.',
+    bad_day: 'You can only check in for today or yesterday.',
+    bad_target: "You can't cheer for yourself.",
+  };
+  const statusText = s => STATUS_TEXT[s] || 'Something went wrong. Try again.';
+
+  // ---------- state ----------
+  const state = {
+    people: [],
+    done: new Set(),          // `${id}|${day}`
+    resets: new Map(),        // id -> sorted days
+    cheers: [],               // [from, to, day]
+    loaded: false,
+    loadError: '',
+    me: loadMe(),
+    tab: 'today',
+    login: { step: 'pick', personId: null, error: '' },
+    busy: false,
+    drafts: {},               // unsaved form values, kept across re-renders
+    fx: {},                   // animation moments for the next render
+  };
+  const draft = (id, fallback) => (id in state.drafts ? state.drafts[id] : fallback);
+  const keep = id => e => { state.drafts[id] = e.target.value; };
+
+  function loadMe() {
+    try { const m = JSON.parse(localStorage.getItem(ME_KEY)); return m && m.id && m.pin ? m : null; } catch { return null; }
+  }
+  function saveMe(me) {
+    state.me = me;
+    if (me) localStorage.setItem(ME_KEY, JSON.stringify(me)); else localStorage.removeItem(ME_KEY);
+  }
+
+  const person = id => state.people.find(p => p.id === id);
+  const isDone = (id, d) => state.done.has(id + '|' + d);
+  const isBirthday = (p, d) => !!p.birthday && p.birthday === d.slice(5);
+  const hasPlan = p => !!(p.diet || p.mods || p.encourage);
+  const extrasOf = p => (p.extras || '').split('\n').map(x => x.trim()).filter(Boolean);
+  const MAX_EXTRAS = 8;
+  // Ideas from the group chat; anyone can type their own.
+  const EXTRA_IDEAS = ['No social media', 'Sober-minded', 'No energy drinks', 'No caffeine', 'Cold shower or ice dip', 'Journal what I’m learning', 'In bed by 11'];
+  const chips = (items, cls) => h('ul', { class: 'chips ' + (cls || '') }, items.map(x => h('li', { class: 'chip' }, x)));
+  const cheersTo = (id, d) => state.cheers.filter(c => c[1] === id && c[2] === d).map(c => c[0]);
+  const cheered = (from, to, d) => state.cheers.some(c => c[0] === from && c[1] === to && c[2] === d);
+
+  function lastReset(id, phase, upTo) {
+    let r = null;
+    for (const d of state.resets.get(id) || []) if (d >= phase.start && d <= upTo) r = d;
+    return r;
+  }
+
+  // Days done in a row, counting back from today (or yesterday if today isn't done yet).
+  function streak(id, t, phase) {
+    if (phase.key === 'pre') return 0;
+    const end = phase.key === 'after' ? phase.end : t;
+    const reset = lastReset(id, phase, end);
+    let d = isDone(id, end) ? end : addDays(end, -1);
+    let n = 0;
+    while (d >= phase.start && (!reset || d > reset) && isDone(id, d)) { n++; d = addDays(d, -1); }
+    return n;
+  }
+  // The day someone is on: today's number if done, otherwise the one they're working on.
+  function dayNumber(id, t, phase) {
+    const s = streak(id, t, phase);
+    return isDone(id, t) || phase.key === 'after' ? s : s + 1;
+  }
+  const groupDay = (t, phase) => Math.min(diffDays(t, phase.start) + 1, phase.length);
+
+  // ---------- data loading ----------
+  const typing = () => { const a = document.activeElement; return !!a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName); };
+
+  async function refresh(opts) {
+    try {
+      const data = await withTimeout(api.board(C.SOFT_START || C.HARD_START), 12000);
+      state.people = data.people || [];
+      state.done = new Set((data.checkins || []).map(([id, d]) => id + '|' + d));
+      const resets = new Map();
+      for (const [id, d] of data.resets || []) {
+        if (!resets.has(id)) resets.set(id, []);
+        resets.get(id).push(d);
+      }
+      for (const list of resets.values()) list.sort();
+      state.resets = resets;
+      state.cheers = data.cheers || [];
+      state.loaded = true;
+      state.loadError = '';
+      if (state.me && !person(state.me.id)) saveMe(null);
+    } catch (e) {
+      state.loadError = e.message || 'Could not load the group.';
+    }
+    if (opts && opts.quiet && (typing() || document.getElementById('sheet').open)) return;
+    render();
+  }
+
+  function withTimeout(promise, ms) {
+    let timer;
+    return Promise.race([
+      promise.finally(() => clearTimeout(timer)),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('The group took too long to load. Check your connection.')), ms); }),
+    ]);
+  }
+
+  async function run(fn) {
+    if (state.busy) return null;
+    state.busy = true; render();
+    try { return await fn(); }
+    catch (e) { toast(e.message || 'Something went wrong. Try again.'); return null; }
+    finally { state.busy = false; render(); }
+  }
+
+  // Runs a write; on a PIN problem signs this phone out so the person can sign in again.
+  async function write(fn) {
+    const r = await run(fn);
+    if (!r) return false;
+    if (r.status !== 'ok') {
+      toast(statusText(r.status));
+      if (r.status === 'bad_pin' || r.status === 'no_user') { saveMe(null); render(); }
+      return false;
+    }
+    return true;
+  }
+
+  // ---------- tiny DOM helpers ----------
+  function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k === 'style') el.style.cssText = v;
+      else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v === true ? '' : v);
+    }
+    for (const kid of kids.flat(Infinity)) {
+      if (kid == null || kid === false) continue;
+      el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    }
+    return el;
+  }
+
+  // Icons are fixed strings written here, never data.
+  const ICONS = {
+    today: '<path d="M12 3v2M12 19v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M3 12h2M19 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4"/><circle cx="12" cy="12" r="4"/>',
+    group: '<circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3 2.8-4.8 5.5-4.8s4.9 1.8 5.5 4.8"/><circle cx="17" cy="9" r="2.6"/><path d="M15.8 14.4c2.4.1 4.1 1.7 4.7 4.6"/>',
+    plan: '<path d="M7 3.5h7.5L19 8v12.5H7z"/><path d="M14 3.5V8h5M10 12.5h6M10 16h6"/>',
+    rules: '<path d="M5 4.5h11a3 3 0 0 1 3 3v12H8a3 3 0 0 1-3-3z"/><path d="M5 16.5a3 3 0 0 1 3-3h11"/>',
+    check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  };
+  function icon(name, cls) {
+    const s = h('span', { class: 'icon ' + (cls || ''), 'aria-hidden': 'true' });
+    s.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
+    return s;
+  }
+
+  // The aurora: teal → blue → violet → pink. Days later in the run glow warmer.
+  const AURORA = [[45, 226, 170], [56, 182, 255], [139, 92, 246], [244, 114, 182]];
+  function auroraAt(t) {
+    const x = Math.max(0, Math.min(1, t)) * (AURORA.length - 1);
+    const i = Math.min(Math.floor(x), AURORA.length - 2), f = x - i;
+    const c = AURORA[i].map((v, k) => Math.round(v + (AURORA[i + 1][k] - v) * f));
+    return `rgb(${c[0]},${c[1]},${c[2]})`;
+  }
+
+  // ---------- motion ----------
+  // Screens are rebuilt on every render, so motion works by remembering the last value
+  // drawn for a key and animating from it to the new one after the DOM is in place.
+  const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const lastVals = {};
+  function tweenFrom(key, to, start) {
+    const from = key in lastVals ? lastVals[key] : (start === undefined ? to : start);
+    lastVals[key] = to;
+    return reducedMotion() ? to : from;
+  }
+  const effects = [];
+  const afterRender = fn => { effects.push(fn); };
+  let fx = {}; // one-shot moments for this render: { checked, restarted, water, waterGoal, cheer, chip, tab }
+
+  function countUp(el, from, to, ms, format) {
+    const f = format || (v => String(Math.round(v)));
+    if (from === to || reducedMotion()) { el.textContent = f(to); return; }
+    const t0 = performance.now();
+    const step = now => {
+      const k = Math.min(1, (now - t0) / ms), e = 1 - Math.pow(1 - k, 3);
+      el.textContent = f(from + (to - from) * e);
+      if (k < 1) requestAnimationFrame(step);
+    };
+    el.textContent = f(from);
+    requestAnimationFrame(step);
+  }
+
+  const AURORA_HEX = ['#2DE2AA', '#38B6FF', '#8B5CF6', '#F472B6', '#FFFFFF'];
+  // A one-off particle burst on a canvas laid over the page.
+  function burst(x, y, opts) {
+    if (reducedMotion()) return;
+    const o = Object.assign({ colors: AURORA_HEX, count: 70, power: 9, gravity: 0.22, shapes: ['rect', 'circle'], up: 0.35 }, opts);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const c = document.createElement('canvas');
+    c.className = 'fx-canvas';
+    c.width = innerWidth * dpr; c.height = innerHeight * dpr;
+    document.body.append(c);
+    const ctx = c.getContext('2d');
+    ctx.scale(dpr, dpr);
+    const ps = Array.from({ length: o.count }, () => {
+      const a = Math.random() * Math.PI * 2, s = o.power * (0.35 + Math.random() * 0.65);
+      return {
+        x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - o.power * o.up, r: 2 + Math.random() * 4,
+        c: o.colors[Math.random() * o.colors.length | 0], rot: Math.random() * 6, vr: (Math.random() - 0.5) * 0.3,
+        life: 0, max: 45 + Math.random() * 40, shape: o.shapes[Math.random() * o.shapes.length | 0],
+      };
+    });
+    const tick = () => {
+      ctx.clearRect(0, 0, innerWidth, innerHeight);
+      let alive = 0;
+      for (const p of ps) {
+        if (p.life++ > p.max) continue;
+        alive++;
+        p.vx *= 0.97; p.vy = p.vy * 0.97 + o.gravity; p.x += p.vx; p.y += p.vy; p.rot += p.vr;
+        ctx.globalAlpha = Math.max(0, 1 - p.life / p.max);
+        ctx.fillStyle = p.c;
+        ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+        if (p.shape === 'circle') { ctx.beginPath(); ctx.arc(0, 0, p.r * 0.7, 0, 7); ctx.fill(); }
+        else ctx.fillRect(-p.r, -p.r * 0.4, p.r * 2, p.r * 0.8);
+        ctx.restore();
+      }
+      if (alive) requestAnimationFrame(tick); else c.remove();
+    };
+    requestAnimationFrame(tick);
+  }
+
+  // Text (an emoji or "+500 mL") that floats up and fades out.
+  function floatUp(parent, text, x, y, cls) {
+    if (reducedMotion()) return;
+    const el = h('span', { class: 'float-up ' + (cls || ''), 'aria-hidden': 'true', style: `left:${x}px;top:${y}px` }, text);
+    parent.append(el);
+    el.addEventListener('animationend', () => el.remove());
+  }
+
+  const centerOf = el => { const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+
+  let ringCount = 0;
+  function ring(frac, key) {
+    const id = 'rg' + (++ringCount);
+    const to = Math.max(0, Math.min(1, frac));
+    const from = key ? tweenFrom('ring:' + key, to, 0) : to;
+    const r = 88, circ = 2 * Math.PI * r;
+    const el = h('div', { class: 'ring', 'aria-hidden': 'true' });
+    el.innerHTML = `<svg viewBox="0 0 200 200"><defs><linearGradient id="${id}" x1="1" y1=".5" x2="0" y2=".5">
+      <stop offset="0" stop-color="#2DE2AA"/><stop offset=".4" stop-color="#38B6FF"/><stop offset=".75" stop-color="#8B5CF6"/><stop offset="1" stop-color="#F472B6"/></linearGradient></defs>
+      <circle cx="100" cy="100" r="${r}" class="ring-track"/>
+      <circle cx="100" cy="100" r="${r}" class="ring-fill" stroke="url(#${id})" stroke-dasharray="${circ.toFixed(1)}"
+        style="stroke-dashoffset:${(circ * (1 - from)).toFixed(1)}${to === 0 && from === 0 ? ';opacity:0' : ''}"/></svg>`;
+    if (from !== to) afterRender(() => { const c = el.querySelector('.ring-fill'); c.style.opacity = '1'; c.style.strokeDashoffset = (circ * (1 - to)).toFixed(1); });
+    return el;
+  }
+
+  // A number that counts from its last drawn value to the new one.
+  function liveNum(key, value, cls, format, ms) {
+    const from = tweenFrom('num:' + key, value, 0);
+    const f = format || (v => String(Math.round(v)));
+    const el = h('span', { class: cls || 'num' }, f(from));
+    if (from !== value) afterRender(() => countUp(el, from, value, ms || 900, f));
+    return el;
+  }
+
+  function avatar(p, cls) {
+    let hsh = 0;
+    for (const ch of p.name) hsh = (hsh * 31 + ch.charCodeAt(0)) >>> 0;
+    const a = auroraAt((hsh % 100) / 100), b = auroraAt(((hsh >> 7) % 100) / 100);
+    return h('span', { class: 'avatar ' + (cls || ''), style: `background:linear-gradient(135deg, ${a}, ${b})`, 'aria-hidden': 'true' },
+      (p.name.trim()[0] || '?').toUpperCase());
+  }
+
+  let toastTimer;
+  function toast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
+  }
+
+  // ---------- water (kept on this phone only; instant, no network) ----------
+  const WATER_PREFIX = 'hard75.water.';
+  const waterGoal = phase => phase.key === 'soft' ? 3000 : 3785; // 3 L in December, a gallon in 75 Hard
+  const fmtL = ml => (Math.round(ml / 100) / 10).toFixed(1).replace(/\.0$/, '');
+  function getWater(id, d) {
+    try { const w = JSON.parse(localStorage.getItem(WATER_PREFIX + id + '.' + d)); return Array.isArray(w) ? w : []; } catch { return []; }
+  }
+  function setWater(id, d, log) {
+    localStorage.setItem(WATER_PREFIX + id + '.' + d, JSON.stringify(log));
+    // forget days older than two weeks
+    const cutoff = addDays(d, -14);
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(WATER_PREFIX) && k.slice(-10) < cutoff) localStorage.removeItem(k);
+    }
+  }
+
+  const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent);
+  const listNames = ids => {
+    const names = ids.map(id => person(id)).filter(Boolean).map(p => p.name);
+    if (names.length <= 2) return names.join(' and ');
+    return `${names.slice(0, 2).join(', ')} and ${names.length - 2} more`;
+  };
+
+  // ---------- render ----------
+  const app = document.getElementById('app');
+
+  function render() {
+    const focusId = document.activeElement && document.activeElement.id;
+    effects.length = 0;
+    fx = state.fx; state.fx = {};
+    app.replaceChildren(state.me ? mainView() : loginView());
+    if (focusId) { const el = document.getElementById(focusId); if (el) el.focus(); }
+    // two frames: let the browser paint the starting values before moving to the new ones
+    const run = effects.splice(0);
+    if (run.length) requestAnimationFrame(() => requestAnimationFrame(() => run.forEach(f => { try { f(); } catch (e) { console.warn(e); } })));
+  }
+
+  function demoBanner() {
+    return DEMO ? h('p', { class: 'demo' }, 'Demo mode: data stays on this device. Sample people use PIN 0000.') : null;
+  }
+
+  // ----- login -----
+  function loginView() {
+    const L = state.login;
+    const wrap = h('main', { class: 'login' },
+      demoBanner(),
+      h('header', { class: 'login-head' },
+        h('p', { class: 'mark', 'aria-hidden': 'true' }, '75'),
+        h('h1', {}, L.step === 'join' ? 'Join the group' : 'Who’s checking in?'),
+        L.step === 'pick' ? h('p', { class: 'muted' }, `Jan 1 to Mar 16. ${state.people.length ? state.people.length + ' people in.' : ''}`) : null));
+
+    if (!state.loaded) {
+      wrap.append(state.loadError ? errorBox(state.loadError) : h('p', { class: 'muted' }, 'Loading the group…'));
+      return wrap;
+    }
+
+    if (L.step === 'pin') {
+      const p = person(L.personId);
+      if (!p) { L.step = 'pick'; return loginView(); }
+      wrap.append(pinForm(p, async pin => {
+        const r = await run(() => api.signIn(p.id, pin));
+        if (!r) return;
+        if (r.status === 'ok') { saveMe({ id: p.id, pin }); state.tab = 'today'; L.step = 'pick'; L.error = ''; render(); }
+        else { L.error = statusText(r.status); state.fx.pinError = true; render(); }
+      }, () => { L.step = 'pick'; L.error = ''; render(); }));
+      return wrap;
+    }
+
+    if (L.step === 'join') { wrap.append(joinForm()); return wrap; }
+
+    const list = h('ul', { class: 'names' }, state.people.map(p =>
+      h('li', {}, h('button', { class: 'name-btn', onclick: () => { L.step = 'pin'; L.personId = p.id; L.error = ''; render(); } }, avatar(p), h('span', {}, p.name)))));
+    wrap.append(
+      state.people.length ? list : h('p', { class: 'muted' }, 'Nobody has joined yet. Be the first.'),
+      h('button', { class: 'btn glass wide', onclick: () => { L.step = 'join'; L.error = ''; render(); } }, 'I’m not on the list yet'));
+    return wrap;
+  }
+
+  function pinForm(p, onDone, onBack) {
+    const input = h('input', {
+      id: 'pin', class: 'pin' + (fx.pinError ? ' shake' : ''), type: 'password', inputmode: 'numeric', pattern: '[0-9]*', maxlength: '4',
+      autocomplete: 'one-time-code', 'aria-label': 'PIN', required: true,
+    });
+    const submit = () => { const v = input.value.trim(); if (/^\d{4}$/.test(v)) onDone(v); };
+    input.addEventListener('input', () => { input.value = input.value.replace(/\D/g, '').slice(0, 4); if (input.value.length === 4) submit(); });
+    const form = h('form', { class: 'stack pin-form', onsubmit: e => { e.preventDefault(); submit(); } },
+      h('div', { class: 'pin-who' }, avatar(p, 'lg'), h('label', { for: 'pin', class: 'big-label' }, `Hi ${p.name}. Enter your PIN.`)),
+      input,
+      state.login.error ? h('p', { class: 'error' }, state.login.error) : null,
+      h('button', { type: 'button', class: 'btn link', onclick: onBack }, 'Not you? Pick another name'));
+    setTimeout(() => input.focus(), 0);
+    return form;
+  }
+
+  function birthdayInputs(value, idPrefix) {
+    const [m, d] = [draft(idPrefix + '-m', value ? value.slice(0, 2) : ''), draft(idPrefix + '-d', value ? value.slice(3) : '')];
+    const month = h('select', { id: idPrefix + '-m', 'aria-label': 'Birthday month', onchange: keep(idPrefix + '-m') },
+      h('option', { value: '' }, 'Month'),
+      MONTHS.map((name, i) => h('option', { value: pad(i + 1), selected: pad(i + 1) === m }, name)));
+    const day = h('select', { id: idPrefix + '-d', 'aria-label': 'Birthday day', onchange: keep(idPrefix + '-d') },
+      h('option', { value: '' }, 'Day'),
+      Array.from({ length: 31 }, (_, i) => h('option', { value: pad(i + 1), selected: pad(i + 1) === d }, i + 1)));
+    const read = () => month.value && day.value ? `${month.value}-${day.value}` : '';
+    return { el: h('div', { class: 'row-2' }, month, day), read };
+  }
+
+  function joinForm() {
+    const L = state.login;
+    const name = h('input', { id: 'join-name', type: 'text', maxlength: '40', autocomplete: 'given-name', required: true, value: draft('join-name', ''), oninput: keep('join-name') });
+    const pin = h('input', { id: 'join-pin', type: 'password', inputmode: 'numeric', pattern: '[0-9]*', maxlength: '4', autocomplete: 'new-password', required: true });
+    pin.addEventListener('input', () => { pin.value = pin.value.replace(/\D/g, '').slice(0, 4); });
+    const bday = birthdayInputs('', 'join-bday');
+    const form = h('form', {
+      class: 'stack', onsubmit: async e => {
+        e.preventDefault();
+        if (!name.value.trim()) { L.error = statusText('bad_name'); return render(); }
+        if (!/^\d{4}$/.test(pin.value)) { L.error = statusText('bad_pin_format'); return render(); }
+        const v = { name: name.value.trim(), pin: pin.value };
+        const r = await run(() => api.join(v.name, v.pin, bday.read()));
+        if (!r) return;
+        if (r.status !== 'ok') { L.error = statusText(r.status); return render(); }
+        saveMe({ id: r.id, pin: v.pin });
+        L.step = 'pick'; L.error = ''; state.drafts = {};
+        state.tab = 'plan';
+        await refresh();
+        toast('You’re in. Add your plan so the group can keep you accountable.');
+      },
+    },
+      h('label', { for: 'join-name' }, 'Your name'), name,
+      h('label', { for: 'join-pin' }, 'Pick a 4-digit PIN'),
+      h('p', { class: 'hint' }, 'You type it once per phone.'),
+      pin,
+      h('label', { for: 'join-bday-m' }, 'Birthday'),
+      h('p', { class: 'hint' }, 'Your birthday is a free pass on food.'),
+      bday.el,
+      L.error ? h('p', { class: 'error' }, L.error) : null,
+      h('button', { class: 'btn primary wide', type: 'submit', disabled: state.busy }, 'Join the group'),
+      h('button', { type: 'button', class: 'btn link', onclick: () => { L.step = 'pick'; L.error = ''; render(); } }, 'Back to the list'));
+    setTimeout(() => { if (!document.activeElement || document.activeElement === document.body) name.focus(); }, 0);
+    return form;
+  }
+
+  function errorBox(msg) {
+    return h('div', { class: 'error-box' }, h('p', {}, msg), h('button', { class: 'btn glass', onclick: refresh }, 'Try again'));
+  }
+
+  // ----- main -----
+  function mainView() {
+    const me = person(state.me.id);
+    if (!me) return h('main', { class: 'screen' }, state.loadError ? errorBox(state.loadError) : h('p', { class: 'muted pad' }, 'Loading…'));
+    const screens = { today: todayView, group: groupView, rules: rulesView, plan: planView };
+    const t = today();
+    const phase = phaseOf(t);
+    const action = state.tab === 'today' ? actionBar(me, t, phase) : null;
+    return h('div', { class: 'shell' + (action ? ' has-action' : '') },
+      h('main', { class: 'screen' + (fx.tab ? ' enter' : ''), id: 'screen-' + state.tab },
+        demoBanner(), state.loadError ? errorBox(state.loadError) : null, screens[state.tab](me, t, phase)),
+      action,
+      navBar());
+  }
+
+  function navBar() {
+    const tabs = [['today', 'Today'], ['group', 'Group'], ['plan', 'My plan'], ['rules', 'Rules']];
+    return h('nav', { class: 'tabs', 'aria-label': 'Sections' }, tabs.map(([key, label]) =>
+      h('button', {
+        class: 'tab' + (state.tab === key ? ' on' : ''), 'aria-current': state.tab === key ? 'page' : null,
+        onclick: () => {
+          if (state.tab !== key) state.fx.tab = key;
+          state.tab = key; render(); window.scrollTo(0, 0);
+        },
+      }, icon(key, fx.tab === key ? 'pop' : ''), h('span', {}, label))));
+  }
+
+  // ----- today -----
+  function topBar(left, right) {
+    return h('header', { class: 'topbar' }, h('p', {}, left), right ? h('p', { class: 'muted' }, right) : null);
+  }
+
+  function todayView(me, t, phase) {
+    const box = h('div', { class: 'today' });
+    const add = (...kids) => box.append(...kids.filter(k => k != null && k !== false));
+
+    if (phase.key === 'pre') {
+      const n = diffDays(phase.start, t);
+      add(topBar(phase.name, fmtDate(t)),
+        h('section', { class: 'hero' }, ring(0, 'today'),
+          h('div', { class: 'hero-num' }, liveNum('today', n), h('span', { class: 'of' }, n === 1 ? 'day to go' : 'days to go'))),
+        h('p', { class: 'hero-caption' }, `${phase.name} starts ${fmtLong(phase.start)}.`),
+        planNudge(me, t), installCard());
+      return box;
+    }
+
+    if (phase.key === 'after') {
+      const n = streak(me.id, t, phase);
+      add(topBar('75 Hard is finished'),
+        h('section', { class: 'hero done' }, ring(n / phase.length, 'today'),
+          h('div', { class: 'hero-num' }, liveNum('today', n), h('span', { class: 'of' }, 'days in your final run'))),
+        h('p', { class: 'hero-caption' }, 'You did hard things. See you at dinner.'),
+        grid(me.id, t, phase));
+      return box;
+    }
+
+    const doneToday = isDone(me.id, t);
+    const n = dayNumber(me.id, t, phase);
+    const completed = streak(me.id, t, phase);
+    const gd = groupDay(t, phase);
+    const fans = cheersTo(me.id, t);
+    const hero = h('section', { class: 'hero' + (doneToday ? ' done' : '') + (fx.checked ? ' pop' : '') + (fx.restarted ? ' reset' : '') },
+      h('span', { class: 'hero-glow', 'aria-hidden': 'true' }),
+      ring(completed / phase.length, 'today'),
+      h('div', { class: 'hero-num' },
+        h('span', { class: 'label' }, 'Day'),
+        liveNum('today', n),
+        h('span', { class: 'of' }, `of ${phase.length}`)));
+    if (fx.checked) afterRender(() => { const [x, y] = centerOf(hero); burst(x, y, { count: 90, power: 11 }); setTimeout(() => burst(x, y - 40, { count: 40, power: 7 }), 260); });
+
+    add(
+      topBar(phase.key === 'soft' ? `75 Soft, day ${gd} of ${phase.length}` : `Group day ${gd} of ${phase.length}`, fmtDate(t)),
+      hero,
+      h('p', { class: 'hero-caption' }, doneToday ? 'Done for today. Rest up.' : (phase.key === 'soft'
+        ? 'One workout, 3 L of water, reading and prayer.'
+        : 'Diet, two workouts, a gallon of water, reading, prayer, progress pic.')),
+      extrasOf(me).length ? h('section', { class: 'extras', 'aria-label': 'Your extra rules' },
+        h('p', { class: 'muted small' }, 'Plus your extras'), chips(extrasOf(me))) : null,
+      specialDay(me, t, phase),
+      waterCard(me, t, phase),
+      fans.length ? h('p', { class: 'cheers' }, h('span', { class: 'flame', 'aria-hidden': 'true' }, '🔥'),
+        h('span', {}, `${listNames(fans)} cheered you on today.`)) : null);
+
+    // Forgot to tap yesterday?
+    const y = addDays(t, -1);
+    if (y >= phase.start && !isDone(me.id, y) && lastReset(me.id, phase, y) !== y) {
+      add(h('div', { class: 'card' },
+        h('p', {}, `Yesterday (${fmtDate(y)}) isn’t checked in. Did you finish it?`),
+        h('div', { class: 'row-2' },
+          h('button', {
+            class: 'btn glass', disabled: state.busy, onclick: async () => {
+              if (await write(() => api.setDone(me.id, state.me.pin, y, true))) { state.fx.checkedDay = y; await refresh(); }
+            },
+          }, 'Yes, check it in'),
+          h('button', { class: 'btn glass', disabled: state.busy, onclick: () => restartSheet(me, t, phase, y) }, 'No, I missed it'))));
+    }
+
+    add(installCard(), planNudge(me, t), grid(me.id, t, phase),
+      h('button', { class: 'btn link center', onclick: () => restartSheet(me, t, phase) }, 'I missed a day'));
+    return box;
+  }
+
+  // The one thing people come here to do, in reach of the thumb.
+  function actionBar(me, t, phase) {
+    if (phase.key !== 'soft' && phase.key !== 'hard') return null;
+    const doneToday = isDone(me.id, t);
+    const n = dayNumber(me.id, t, phase);
+    if (!doneToday) {
+      return h('div', { class: 'action' }, h('button', {
+        class: 'checkin' + (state.busy ? ' firing' : ''), disabled: state.busy, onclick: async () => {
+          if (await write(() => api.setDone(me.id, state.me.pin, t, true))) {
+            state.fx.checked = true;
+            if (navigator.vibrate) navigator.vibrate([20, 40, 30]);
+            await refresh();
+          }
+        },
+      }, icon('check'), h('span', {}, `Check in day ${n}`)));
+    }
+    const pill = h('div', { class: 'done-pill', role: 'status' }, h('span', { class: 'dp-icon', 'aria-hidden': 'true' }), h('span', {}, `Day ${n} done`));
+    pill.firstChild.innerHTML = '<svg viewBox="0 0 24 24"><circle class="dp-ring" cx="12" cy="12" r="10.5"/><path class="dp-check" d="M7 12.4l3.3 3.3L17.2 8.8"/></svg>';
+    return h('div', { class: 'action done' + (fx.checked ? ' fresh' : '') },
+      pill,
+      h('button', {
+        class: 'btn undo', disabled: state.busy, onclick: async () => {
+          if (!confirm('Undo today’s check-in?')) return;
+          if (await write(() => api.setDone(me.id, state.me.pin, t, false))) await refresh();
+        },
+      }, 'Undo'));
+  }
+
+  const WAVE = 'M0 10 Q 12.5 4 25 10 T 50 10 T 75 10 T 100 10 T 125 10 T 150 10 T 175 10 T 200 10 V 24 H 0 Z';
+  function waterCard(me, t, phase) {
+    const log = getWater(me.id, t);
+    const ml = log.reduce((a, b) => a + b, 0);
+    const goal = waterGoal(phase);
+    const pct = Math.min(100, ml / goal * 100);
+    const reached = ml >= goal;
+    const fromPct = tweenFrom('water-level', pct, 0);
+
+    const wave = cls => { const w = h('span', { class: 'wave ' + cls, 'aria-hidden': 'true' }); w.innerHTML = `<svg viewBox="0 0 200 24" preserveAspectRatio="none"><path d="${WAVE}"/></svg>`; return w; };
+    const fill = h('div', { class: 'water-fill', style: `height:${fromPct}%` }, wave('w1'), wave('w2'));
+    const tank = h('div', {
+      class: 'water-tank', role: 'progressbar', 'aria-label': 'Water today', 'aria-valuemin': '0', 'aria-valuemax': String(goal),
+      'aria-valuenow': String(ml), 'aria-valuetext': `${fmtL(ml)} of ${fmtL(goal)} litres`,
+    },
+      fill,
+      h('div', { class: 'water-readout' },
+        liveNum('water', ml / 1000, 'water-num', v => fmtL(v * 1000), 700),
+        h('span', { class: 'water-of' }, ` of ${fmtL(goal)} L`),
+        reached ? h('span', { class: 'water-done' + (fx.waterGoal ? ' fresh' : '') }, '✓') : null));
+    if (fromPct !== pct) afterRender(() => { fill.style.height = pct + '%'; });
+
+    if (fx.water) afterRender(() => {
+      const w = tank.clientWidth, hgt = tank.clientHeight;
+      const surface = hgt * (1 - pct / 100);
+      floatUp(tank, fx.water.label, w * 0.82, Math.max(22, Math.min(hgt - 22, surface - 4)), 'drop-label');
+      for (let i = 0; !reducedMotion() && i < Math.min(14, 4 + fx.water.v / 100); i++) {
+        const b = h('span', { class: 'bubble', 'aria-hidden': 'true', style: `left:${8 + Math.random() * 84}%;--s:${4 + Math.random() * 8}px;--d:${0.9 + Math.random() * 0.9}s;--delay:${Math.random() * 0.35}s;--rise:${Math.max(20, hgt - surface)}px` });
+        fill.append(b);
+        b.addEventListener('animationend', () => b.remove());
+      }
+      if (fx.waterGoal) {
+        const r = tank.getBoundingClientRect();
+        burst(r.left + r.width / 2, r.top + surface, { colors: ['#2DE2AA', '#38B6FF', '#9BE7FF', '#FFFFFF'], count: 80, power: 9, shapes: ['circle'], up: 0.6 });
+      }
+    });
+
+    const add = (v, label) => {
+      const before = getWater(me.id, t).reduce((a, b) => a + b, 0);
+      setWater(me.id, t, [...getWater(me.id, t), v]);
+      if (navigator.vibrate) navigator.vibrate(15);
+      state.fx.water = { v, label };
+      if (before < goal && before + v >= goal) {
+        state.fx.waterGoal = true;
+        if (navigator.vibrate) navigator.vibrate([20, 40, 20, 40, 40]);
+        toast(phase.key === 'soft' ? '3 L done. 💧' : 'Gallon done. 💧');
+      }
+      render();
+    };
+    return h('section', { class: 'card water' + (reached ? ' reached' : ''), 'aria-label': 'Water' },
+      h('div', { class: 'water-head' }, h('h2', {}, 'Water'), h('p', { class: 'muted small' }, reached ? 'Goal reached' : `${fmtL(Math.max(0, goal - ml))} L to go`)),
+      tank,
+      h('div', { class: 'water-btns' },
+        [[250, '+250 mL'], [500, '+500 mL'], [1000, '+1 L']].map(([v, label]) =>
+          h('button', { type: 'button', class: 'btn glass water-add', onclick: () => add(v, label) }, label)),
+        h('button', {
+          type: 'button', class: 'btn glass water-undo', disabled: !log.length, 'aria-label': 'Undo last drink',
+          onclick: () => { setWater(me.id, t, getWater(me.id, t).slice(0, -1)); render(); },
+        }, '↶')));
+  }
+
+  function specialDay(me, t, phase) {
+    if (isBirthday(me, t)) return h('p', { class: 'card special' }, '🎂 Happy birthday. Food is a free pass today. Everything else still counts.');
+    if (phase.key === 'soft' && t.slice(5) === '12-25') return h('p', { class: 'card special' }, '🎄 Merry Christmas. Food is a free pass today.');
+    return null;
+  }
+
+  function planNudge(me, t) {
+    if (hasPlan(me)) return null;
+    const due = C.PLAN_DUE && t <= C.PLAN_DUE ? ` by ${fmtLong(C.PLAN_DUE)}` : '';
+    return h('div', { class: 'card' },
+      h('p', {}, `Post your diet, changes to the rules and how we can encourage you${due}.`),
+      h('button', { class: 'btn glass', onclick: () => { state.tab = 'plan'; render(); window.scrollTo(0, 0); } }, 'Write my plan'));
+  }
+
+  function installCard() {
+    if (isStandalone() || localStorage.getItem(INSTALL_KEY)) return null;
+    return h('div', { class: 'card install' },
+      h('p', {}, h('strong', {}, 'Put 75 Hard on your home screen. '),
+        isIOS() ? 'Open this page in Safari, tap Share, then Add to Home Screen.' : 'Tap your browser’s menu, then Add to Home screen.'),
+      h('button', { class: 'btn link', onclick: () => { localStorage.setItem(INSTALL_KEY, '1'); render(); } }, 'Done, hide this'));
+  }
+
+  let gridIntroDone = false;
+  function grid(id, t, phase) {
+    const reset = new Set(state.resets.get(id) || []);
+    const cells = [];
+    const intro = !gridIntroDone && !reducedMotion();
+    gridIntroDone = true;
+    const freshDay = fx.checked ? t : fx.checkedDay;
+    for (let i = 0; i < phase.length; i++) {
+      const d = addDays(phase.start, i);
+      let cls = 'cell', label, style = null;
+      if (isDone(id, d)) { cls += ' done'; label = 'done'; style = `--c:${auroraAt(i / (phase.length - 1))}`; }
+      else if (reset.has(d)) { cls += ' missed'; label = 'missed, restarted'; }
+      else if (d < t) { cls += ' empty'; label = 'not checked in'; }
+      else if (d === t) { label = 'today, not done yet'; }
+      else { cls += ' future'; label = 'coming up'; }
+      if (d === t) cls += ' today';
+      if (d === freshDay && isDone(id, d)) cls += ' fresh';
+      if (intro) style = (style ? style + ';' : '') + `--i:${i}`;
+      cells.push(h('li', { class: cls, style, title: `${fmtDate(d)}: ${label}`, 'aria-label': `${fmtDate(d)}: ${label}` }));
+    }
+    return h('section', { class: 'grid-wrap', 'aria-label': `Your ${phase.length} days` },
+      h('div', { class: 'grid-head' }, h('h2', {}, `Your ${phase.length} days`), h('p', { class: 'legend' },
+        h('span', {}, h('i', { class: 'cell done', style: `--c:${auroraAt(.3)}` }), 'Done'),
+        h('span', {}, h('i', { class: 'cell missed' }), 'Restarted'))),
+      h('ol', { class: 'grid' + (intro ? ' intro' : '') }, cells));
+  }
+
+  // ----- restart -----
+  function restartSheet(me, t, phase, presetDay) {
+    const y = addDays(t, -1);
+    const options = [[t, 'Today']];
+    if (y >= phase.start) options.push([y, 'Yesterday']);
+    let pick = presetDay || null;
+    const sheet = document.getElementById('sheet');
+    const draw = () => {
+      sheet.replaceChildren(h('form', { method: 'dialog', class: 'sheet-body' },
+        h('span', { class: 'grabber', 'aria-hidden': 'true' }),
+        h('h2', {}, 'Own it and restart'),
+        h('p', { class: 'muted' }, `Your count goes back to Day 1 and you keep going with the group. We still finish together on ${fmtLong(C.HARD_END)}.`),
+        presetDay ? null : h('fieldset', { class: 'choice' },
+          h('legend', {}, 'Which day did you miss?'),
+          options.map(([d, label]) => h('label', {},
+            h('input', { type: 'radio', name: 'missed', value: d, checked: pick === d, onchange: () => { pick = d; draw(); } }),
+            `${label} (${fmtDate(d)})`))),
+        h('div', { class: 'row-2' },
+          h('button', { class: 'btn glass', value: 'cancel' }, 'Cancel'),
+          h('button', {
+            class: 'btn danger', type: 'button', disabled: !pick || state.busy, onclick: async () => {
+              const ok = await write(() => api.restart(me.id, state.me.pin, pick));
+              sheet.close();
+              if (!ok) return;
+              state.fx.restarted = true;
+              await refresh();
+              toast('Back to Day 1. Own it in the chat and keep going.');
+            },
+          }, 'Restart at Day 1'))));
+    };
+    draw();
+    sheet.showModal();
+  }
+
+  // ----- group -----
+  function cheerButton(me, p, t, big) {
+    if (p.id === me.id) return null;
+    const sent = cheered(me.id, p.id, t);
+    const count = cheersTo(p.id, t).length;
+    return h('button', {
+      class: 'cheer' + (sent ? ' sent' : '') + (big ? ' big' : '') + (fx.cheered === p.id ? ' pop' : ''), disabled: sent || state.busy, 'aria-pressed': sent ? 'true' : 'false',
+      'aria-label': sent ? `You cheered ${p.name} today` : `Cheer ${p.name} on`,
+      onclick: async e => {
+        e.stopPropagation();
+        const [x, y] = centerOf(e.currentTarget);
+        if (await write(() => api.cheer(me.id, state.me.pin, p.id, t))) {
+          if (navigator.vibrate) navigator.vibrate(20);
+          state.fx.cheered = p.id;
+          flames(x, y);
+          await refresh();
+          toast(`You cheered ${p.name} on.`);
+          if (big) personSheet(p);
+        }
+      },
+    }, h('span', { 'aria-hidden': 'true' }, '🔥'), big ? h('span', {}, sent ? 'Cheered today' : 'Send a cheer') : (count ? h('span', { class: 'cheer-n' }, count) : null));
+  }
+
+  function flames(x, y) {
+    if (reducedMotion()) return;
+    const layer = document.getElementById('sheet').open ? document.getElementById('sheet') : document.body;
+    for (let i = 0; i < 7; i++) {
+      setTimeout(() => floatUp(layer, '🔥', x + (Math.random() - 0.5) * 50, y - 10, 'flame-fly'), i * 60);
+    }
+    burst(x, y, { colors: ['#FFB347', '#FF7A59', '#F472B6', '#FFE08A'], count: 34, power: 6, up: 0.5 });
+  }
+
+  function personRow(me, p, t, phase, active) {
+    const done = isDone(p.id, t);
+    const n = active || phase.key === 'after' ? dayNumber(p.id, t, phase) : null;
+    return h('li', { class: 'prow' + (done ? ' done' : '') },
+      h('button', { class: 'pmain', onclick: () => personSheet(p) },
+        avatar(p, done ? 'ringed' : ''),
+        h('span', { class: 'who' },
+          h('span', { class: 'pname' }, p.name, p.id === me.id ? h('span', { class: 'you' }, ' (you)') : null, isBirthday(p, t) ? ' 🎂' : null),
+          h('span', { class: 'sub' }, n != null ? `Day ${n}` : '', !hasPlan(p) ? (n != null ? ', no plan yet' : 'No plan yet') : '')),
+        done ? icon('check', 'done-mark') : null),
+      cheerButton(me, p, t));
+  }
+
+  function groupView(me, t, phase) {
+    const active = phase.key === 'soft' || phase.key === 'hard';
+    const done = state.people.filter(p => isDone(p.id, t));
+    const going = state.people.filter(p => !isDone(p.id, t));
+    const meFirst = list => [...list.filter(p => p.id === me.id), ...list.filter(p => p.id !== me.id)];
+    const total = state.people.length;
+
+    const head = active
+      ? h('section', { class: 'group-hero' },
+        h('div', { class: 'hero small' + (done.length === total && total ? ' done' : '') }, ring(total ? done.length / total : 0, 'group'),
+          h('div', { class: 'hero-num' }, liveNum('group', done.length), h('span', { class: 'of' }, `of ${total} done`))),
+        h('div', { class: 'group-meta' },
+          h('h1', {}, fmtLong(t)),
+          h('p', { class: 'muted' }, phase.key === 'soft' ? `75 Soft, day ${groupDay(t, phase)} of ${phase.length}` : `Group day ${groupDay(t, phase)} of ${phase.length}`),
+          h('p', { class: 'muted' }, 'Tap 🔥 to cheer someone on.')))
+      : h('section', { class: 'group-meta pad-top' }, h('h1', {}, 'The group'), h('p', { class: 'muted' }, `${total} people in.`));
+
+    const section = (title, list) => list.length ? h('section', { class: 'plist' },
+      h('h2', {}, title, h('span', { class: 'count' }, list.length)),
+      h('ul', {}, meFirst(list).map(p => personRow(me, p, t, phase, active)))) : null;
+
+    return h('div', {}, head,
+      active ? section('Still going', going) : null,
+      active ? section('Done today', done) : section('Everyone', state.people));
+  }
+
+  function personSheet(p) {
+    const t = today();
+    const phase = phaseOf(t);
+    const me = person(state.me.id);
+    const sheet = document.getElementById('sheet');
+    const part = (title, text) => h('section', { class: 'plan-part' },
+      h('h3', {}, title), text ? h('p', { class: 'pre' }, text) : h('p', { class: 'muted' }, 'Not posted yet.'));
+    const recent = [];
+    if (phase.key !== 'pre') {
+      for (let i = 13; i >= 0; i--) {
+        const d = addDays(t, -i);
+        if (d < phase.start || d > phase.end) continue;
+        const done = isDone(p.id, d);
+        recent.push(h('li', {
+          class: 'cell' + (done ? ' done' : d === t ? ' today' : ' empty'),
+          style: done ? `--c:${auroraAt(diffDays(d, phase.start) / (phase.length - 1))}` : null,
+          'aria-label': `${fmtDate(d)}: ${done ? 'done' : 'not done'}`,
+        }));
+      }
+    }
+    const fans = cheersTo(p.id, t);
+    sheet.replaceChildren(h('form', { method: 'dialog', class: 'sheet-body' },
+      h('span', { class: 'grabber', 'aria-hidden': 'true' }),
+      h('header', { class: 'sheet-head' },
+        avatar(p, 'lg' + (isDone(p.id, t) ? ' ringed' : '')),
+        h('div', {},
+          h('h2', {}, p.name),
+          h('p', { class: 'muted' }, phase.key === 'pre' ? 'Starting soon' : `Day ${dayNumber(p.id, t, phase)}${isDone(p.id, t) ? ', done today' : ', still going'}`))),
+      me ? cheerButton(me, p, t, true) : null,
+      fans.length ? h('p', { class: 'muted small' }, `🔥 from ${listNames(fans)} today`) : null,
+      recent.length ? h('div', {}, h('h3', { class: 'mini-title' }, 'Last two weeks'), h('ol', { class: 'grid mini' }, recent)) : null,
+      part('Diet', p.diet),
+      part('Changes to the rules', p.mods),
+      part('How to encourage me', p.encourage),
+      extrasOf(p).length ? h('section', { class: 'plan-part' }, h('h3', {}, 'Extra rules'), chips(extrasOf(p))) : null,
+      part('Reading', p.reading),
+      p.birthday ? part('Birthday free pass', fmtBirthday(p.birthday)) : null,
+      h('button', { class: 'btn glass wide', value: 'close' }, 'Close')));
+    if (!sheet.open) sheet.showModal();
+  }
+
+  // ----- my plan -----
+  function planView(me) {
+    const field = (id, label, value, rows, hint, max) => [
+      h('label', { for: id }, label),
+      hint ? h('p', { class: 'hint' }, hint) : null,
+      rows
+        ? h('textarea', { id, rows: String(rows), maxlength: String(max || 2000), oninput: keep(id) }, draft(id, value || ''))
+        : h('input', { id, type: 'text', value: draft(id, value || ''), maxlength: String(max || 300), oninput: keep(id) }),
+    ];
+    const bday = birthdayInputs(me.birthday || '', 'plan-bday');
+    const currentExtras = () => state.drafts.extras || extrasOf(me);
+    const setExtras = list => { state.drafts.extras = list; render(); };
+
+    function extrasEditor() {
+      const list = currentExtras();
+      const input = h('input', { id: 'extra-new', type: 'text', maxlength: '60', placeholder: 'Type your own', value: draft('extra-new', ''), oninput: keep('extra-new'),
+        onkeydown: e => { if (e.key === 'Enter') { e.preventDefault(); addTyped(); } } });
+      const add = x => {
+        const v = x.trim().slice(0, 60);
+        if (!v || list.some(y => y.toLowerCase() === v.toLowerCase()) || list.length >= MAX_EXTRAS) return;
+        state.fx.chip = v;
+        setExtras([...list, v]);
+      };
+      const addTyped = () => { const v = input.value; state.drafts['extra-new'] = ''; add(v); setTimeout(() => document.getElementById('extra-new')?.focus(), 0); };
+      const ideas = EXTRA_IDEAS.filter(x => !list.some(y => y.toLowerCase() === x.toLowerCase()));
+      return h('fieldset', { class: 'extras-edit' },
+        h('legend', {}, 'My extra rules'),
+        h('p', { class: 'hint' }, 'Anything you’re adding on top, like no social media. Checking in means you did these too.'),
+        list.length ? h('ul', { class: 'chips' }, list.map((x, i) => h('li', { class: 'chip on' + (fx.chip === x ? ' pop' : '') }, h('span', {}, x),
+          h('button', { type: 'button', class: 'chip-x', 'aria-label': `Remove ${x}`, onclick: () => setExtras(list.filter((_, k) => k !== i)) }, '×')))) : null,
+        list.length < MAX_EXTRAS ? h('div', { class: 'extra-add' }, input, h('button', { type: 'button', class: 'btn glass', onclick: addTyped }, 'Add')) : h('p', { class: 'hint' }, `That’s the most you can add (${MAX_EXTRAS}).`),
+        list.length < MAX_EXTRAS && ideas.length ? h('div', {}, h('p', { class: 'hint' }, 'Ideas from the chat'),
+          h('ul', { class: 'chips' }, ideas.map(x => h('li', {}, h('button', { type: 'button', class: 'chip idea', onclick: () => add(x) }, '+ ' + x))))) : null);
+    }
+
+    const form = h('form', {
+      class: 'stack', onsubmit: async e => {
+        e.preventDefault();
+        const val = id => document.getElementById(id).value.trim();
+        const plan = { birthday: bday.read(), diet: val('plan-diet'), mods: val('plan-mods'), encourage: val('plan-encourage'), reading: val('plan-reading'), extras: currentExtras().join('\n') };
+        if (!(await write(() => api.savePlan(me.id, state.me.pin, plan)))) return;
+        state.drafts = {};
+        await refresh();
+        toast('Plan saved. The group can see it now.');
+      },
+    },
+      h('header', { class: 'plan-head' }, avatar(me, 'lg'), h('div', {}, h('h1', {}, 'My plan'),
+        h('p', { class: 'muted' }, 'The whole group can read this. It’s how we keep each other accountable.'))),
+      field('plan-diet', 'Diet', me.diet, 4, 'What you’re eating and cutting out. No cheat meals, no alcohol.'),
+      extrasEditor(),
+      field('plan-mods', 'Changes to the rules', me.mods, 3, 'For example, one 90-minute workout on work days.'),
+      field('plan-encourage', 'How we can encourage you', me.encourage, 3),
+      field('plan-reading', 'What you’re reading', me.reading, 0, 'Bible plan, book title, or both.'),
+      h('label', { for: 'plan-bday-m' }, 'Birthday'),
+      h('p', { class: 'hint' }, 'Your birthday is a free pass on food.'),
+      bday.el,
+      h('button', { class: 'btn primary wide', type: 'submit', disabled: state.busy }, 'Save plan'));
+
+    return h('div', {}, form,
+      h('section', { class: 'account' },
+        h('h2', {}, 'This phone'),
+        h('p', { class: 'muted' }, isIOS()
+          ? 'To put the app on your home screen, open it in Safari, tap Share, then Add to Home Screen.'
+          : 'To put the app on your home screen, tap your browser’s menu, then Add to Home screen.'),
+        h('button', {
+          class: 'btn glass', onclick: () => { if (confirm('Sign out on this phone? You’ll need your PIN to get back in.')) { saveMe(null); state.drafts = {}; render(); } },
+        }, 'Sign out')));
+  }
+
+  // ----- rules -----
+  function rulesView() {
+    const rule = (n, title, detail) => h('li', { class: 'rule' },
+      h('span', { class: 'rule-n', 'aria-hidden': 'true' }, n),
+      h('div', {}, h('strong', {}, title), detail ? h('p', { class: 'muted' }, detail) : null));
+    return h('div', { class: 'prose' },
+      h('h1', {}, 'The rules'),
+      h('p', { class: 'muted' }, `Every day from ${fmtLong(C.HARD_START)} to ${fmtLong(C.HARD_END)}. Dinner together on the last day.`),
+      h('blockquote', {}, h('p', {}, 'Physical training has some value, but godliness has value for everything.'), h('cite', {}, '1 Timothy 4:8')),
+      h('ol', { class: 'rules' },
+        rule(1, 'Follow your diet', 'No cheat meals, no alcohol. Your birthday is a free pass on food.'),
+        rule(2, 'Two 45-minute workouts', 'One of them outside. Ladies, with how early it gets dark, both can be inside. One 90-minute session is fine.'),
+        rule(3, 'Drink a gallon of water', 'About 3.8 L. Get your electrolytes in too.'),
+        rule(4, 'Read', 'A chapter of the Bible or 10 pages of a nonfiction book.'),
+        rule(5, 'Pray for 10 minutes', null),
+        rule(6, 'Take a progress pic', 'Pics stay on your phone. If you share, guys with guys and girls with girls.')),
+      h('section', { class: 'card' }, h('h2', {}, 'Check in'),
+        h('p', {}, 'When you’ve finished everything, tap Check in on the Today page, then post your ✅ in the chat. Checking in after midnight still counts for the day before, until 3am.')),
+      h('section', { class: 'card' }, h('h2', {}, 'Miss a day'),
+        h('p', {}, 'Restart at Day 1. Own it in the chat and keep going with the group. We still finish together.')),
+      h('section', { class: 'card' }, h('h2', {}, 'Change your plan'),
+        h('p', {}, 'You’re free to. Write it in My plan and tell the group, so we can keep you accountable. You can also add your own extra rules there, like no social media.')),
+      h('section', { class: 'card' }, h('h2', {}, '75 Soft warm-up in December'),
+        h('ul', {},
+          h('li', {}, 'Eat clean-ish'),
+          h('li', {}, 'One 45-minute workout a day, one rest day a week'),
+          h('li', {}, '3 L of water'),
+          h('li', {}, 'A chapter of the Bible or 10 pages of nonfiction, plus prayer'),
+          h('li', {}, 'Christmas Day is a free pass on food'))),
+      h('p', { class: 'closing' }, 'At the end of the day, it’s between you and God.'));
+  }
+
+  // ---------- start ----------
+  const sheetEl = document.getElementById('sheet');
+  sheetEl.addEventListener('click', e => { if (e.target === sheetEl) sheetEl.close(); }); // tap outside to close
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh({ quiet: true }); });
+  setInterval(() => { if (!document.hidden && !state.busy) refresh({ quiet: true }); }, 60000);
+  render();
+  refresh();
+})();

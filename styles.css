@@ -172,6 +172,8 @@ input:focus, textarea:focus, select:focus { border-color: var(--sky); outline: n
 .cell.done { background: var(--c, var(--teal)); box-shadow: 0 0 10px -2px var(--c, var(--teal)); }
 .cell.future { background: transparent; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .1); }
 .cell.empty { background: rgba(255, 255, 255, .07); }
+.cell.missed { background: transparent; box-shadow: inset 0 0 0 1.5px var(--alarm); position: relative; }
+.cell.missed::after { content: ''; position: absolute; inset: 46% 18%; background: var(--alarm); border-radius: 2px; transform: rotate(-45deg); }
 .cell.today { box-shadow: inset 0 0 0 2px var(--text); }
 .cell.done.today { box-shadow: inset 0 0 0 2px var(--text), 0 0 12px var(--c); }
 .grid.mini { grid-template-columns: repeat(14, 1fr); margin-top: 8px; }

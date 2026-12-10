@@ -1251,6 +1251,7 @@
       const d = addDays(phase.start, i);
       let cls = 'cell', label, style = null;
       if (isDone(id, d)) { cls += ' done'; label = 'done'; style = `--c:${auroraAt(i / (phase.length - 1))}`; }
+      else if (missedDay(id, d)) { cls += ' missed'; label = 'missed'; }
       else if (d < t) { cls += ' empty'; label = 'not checked in'; }
       else if (d === t) { label = 'today, not done yet'; }
       else { cls += ' future'; label = 'coming up'; }
@@ -1261,7 +1262,8 @@
     }
     return h('section', { class: 'grid-wrap', 'aria-label': `Your ${phase.length} days` },
       h('div', { class: 'grid-head' }, h('h2', {}, `Your ${phase.length} days`), h('p', { class: 'legend' },
-        h('span', {}, h('i', { class: 'cell done', style: `--c:${auroraAt(.3)}` }), 'Done'))),
+        h('span', {}, h('i', { class: 'cell done', style: `--c:${auroraAt(.3)}` }), 'Done'),
+        h('span', {}, h('i', { class: 'cell missed' }), 'Missed'))),
       h('ol', { class: 'grid' + (intro ? ' intro' : '') }, cells));
   }
 

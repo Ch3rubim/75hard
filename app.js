@@ -57,7 +57,7 @@
 
   // ---------- backends ----------
   const Supa = {
-    async call(fn, args) {
+    async call(fn, args, keepalive) {
       const key = C.SUPABASE_ANON_KEY;
       const headers = { 'Content-Type': 'application/json', apikey: key };
       if (key.startsWith('eyJ')) headers.Authorization = 'Bearer ' + key;
@@ -66,7 +66,7 @@
       const timer = setTimeout(() => ctrl.abort(), 15000);
       try {
         const res = await fetch(C.SUPABASE_URL.replace(/\/$/, '') + '/rest/v1/rpc/' + fn, {
-          method: 'POST', headers, body: JSON.stringify(args || {}), signal: ctrl.signal,
+          method: 'POST', headers, body: JSON.stringify(args || {}), signal: ctrl.signal, keepalive: !!keepalive,
         });
         if (!res.ok) throw new Error(`The server answered ${res.status}. Check your connection and try again.`);
         return await res.json();
@@ -80,6 +80,8 @@
     signIn: (id, pin) => Supa.call('sign_in', { p_id: id, p_pin: pin, p_code: groupCode() || null }),
     savePush: (id, key, sub) => Supa.call('save_push', { p_id: id, p_key: key, p_sub: sub }),
     deletePush: (id, key, endpoint) => Supa.call('delete_push', { p_id: id, p_key: key, p_endpoint: endpoint }),
+    // keepalive: a save started as the app is closed still reaches the server
+    saveDay: (id, key, day, ticks, water) => Supa.call('save_day', { p_id: id, p_key: key, p_day: day, p_ticks: ticks, p_water: water }, true),
     adminInfo: (id, key) => Supa.call('admin_info', { p_id: id, p_key: key }),
     adminSetCode: (id, key, code) => Supa.call('admin_set_code', { p_id: id, p_key: key, p_code: code }),
     adminResetPin: (id, key, target, pin) => Supa.call('admin_reset_pin', { p_id: id, p_key: key, p_target: target, p_pin: pin }),
@@ -204,6 +206,7 @@
       },
       savePush: (id, key) => { const db = load(); return wait({ status: auth(db, id, key) }); },
       deletePush: (id, key) => { const db = load(); return wait({ status: auth(db, id, key) }); },
+      saveDay: (id, key) => { const db = load(); return wait({ status: auth(db, id, key) }); }, // demo: the phone copy is the only copy
       adminInfo: (id, key) => { const db = load(); const s = adminOk(db, id, key); return wait(s === 'ok' ? { status: 'ok', code: db.code || null } : { status: s }); },
       adminSetCode: (id, key, code) => {
         const db = load(); const s = adminOk(db, id, key);
@@ -315,6 +318,7 @@
 
   async function refresh(opts) {
     try {
+      const editsBefore = dayEdits;
       const data = await withTimeout(api.board(C.SOFT_START || C.HARD_START, state.me), 12000);
       if (data.status === 'need_code') {
         // a phone with a key never lands here, so any saved sign-in is stale
@@ -334,6 +338,8 @@
       for (const list of resets.values()) list.sort();
       state.resets = resets;
       state.cheers = data.cheers || [];
+      // skip if anything was ticked while this was loading: the answer may predate it
+      if (Array.isArray(data.days) && state.me && state.me.key && dayEdits === editsBefore) takeServerDays(state.me.id, data.days);
       state.loaded = true;
       state.loadError = '';
       if (state.me && !person(state.me.id)) saveMe(null);
@@ -546,16 +552,17 @@
     toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
   }
 
-  // ---------- water (kept on this phone only; instant, no network) ----------
+  // ---------- water (instant from this phone, saved to the server in the background) ----------
   const WATER_PREFIX = 'hard75.water.';
   const waterGoal = phase => phase.key === 'soft' ? 3000 : 3785; // 3 L in December, a gallon in 75 Hard
   const fmtL = ml => (Math.round(ml / 100) / 10).toFixed(1).replace(/\.0$/, '');
   function getWater(id, d) {
     try { const w = JSON.parse(localStorage.getItem(WATER_PREFIX + id + '.' + d)); return Array.isArray(w) ? w : []; } catch { return []; }
   }
-  function setWater(id, d, log) {
+  function setWater(id, d, log, fromServer) {
     localStorage.setItem(WATER_PREFIX + id + '.' + d, JSON.stringify(log));
     forgetOld(d);
+    if (!fromServer) queueDaySave(id, d);
   }
   // forget per-day phone data older than two weeks
   function forgetOld(d) {
@@ -640,14 +647,71 @@
     localStorage.setItem(JOURNAL_PREFIX + id, JSON.stringify(j));
   }
 
-  // ---------- today's checklist (ticks kept on this phone; the check-in itself is shared) ----------
+  // ---------- today's checklist (instant from this phone, saved to the server in the background) ----------
   const TICKS_PREFIX = 'hard75.ticks.';
   function getTicks(id, d) {
     try { const v = JSON.parse(localStorage.getItem(TICKS_PREFIX + id + '.' + d)); return new Set(Array.isArray(v) ? v : []); } catch { return new Set(); }
   }
-  function setTicks(id, d, set) {
+  function setTicks(id, d, set, fromServer) {
     localStorage.setItem(TICKS_PREFIX + id + '.' + d, JSON.stringify([...set]));
     forgetOld(d);
+    if (!fromServer) queueDaySave(id, d);
+  }
+
+  // ---------- saving the checklist and water to the server ----------
+  // Every change shows at once from this phone's copy, then is saved to the server in the
+  // background, so it survives a cleared browser, the WhatsApp browser, or a new phone.
+  // Days changed here but not saved yet are listed in PENDING_KEY ("id|day" -> change count),
+  // so a dropped connection or closed app is retried on the next load, and the server's copy
+  // never overwrites a change that hasn't reached it.
+  const PENDING_KEY = 'hard75.pendingDays';
+  const getPending = () => { try { const p = JSON.parse(localStorage.getItem(PENDING_KEY)); return p && typeof p === 'object' ? p : {}; } catch { return {}; } };
+  const setPending = p => { try { localStorage.setItem(PENDING_KEY, JSON.stringify(p)); } catch { /* ignore */ } };
+  let saveTimer = null, saving = false, dayEdits = 0;
+  function queueDaySave(id, d) {
+    dayEdits++;
+    const p = getPending();
+    p[id + '|' + d] = (p[id + '|' + d] || 0) + 1;
+    setPending(p);
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveDays, 700);
+  }
+  async function saveDays() {
+    clearTimeout(saveTimer); saveTimer = null;
+    const me = state.me;
+    if (saving || !me || !me.key) return;
+    saving = true;
+    try {
+      for (const [k, n] of Object.entries(getPending())) {
+        const [id, d] = k.split('|');
+        let r;
+        if (id === me.id) {
+          try { r = await api.saveDay(id, me.key, d, [...getTicks(id, d)], getWater(id, d)); }
+          catch { saveTimer = setTimeout(saveDays, 30000); return; } // offline: try again soon
+        }
+        if (r && r.status === 'signed_out') return; // keep it until they sign in again
+        // saved, or for someone else / a day the server won't take any more: stop trying
+        const p = getPending();
+        if (p[k] === n) { delete p[k]; setPending(p); } // unless it changed again meanwhile
+        else if (p[k]) saveTimer = setTimeout(saveDays, 700);
+      }
+    } finally { saving = false; }
+  }
+  // Takes the server's copy of each recent day, except days with changes still on their way.
+  function takeServerDays(id, days) {
+    const pending = getPending();
+    const onServer = new Set();
+    for (const [d, ticks, water] of days) {
+      onServer.add(d);
+      if (pending[id + '|' + d]) continue;
+      setTicks(id, d, new Set(Array.isArray(ticks) ? ticks : []), true);
+      setWater(id, d, Array.isArray(water) ? water : [], true);
+    }
+    // anything on this phone the server has never seen (from before saving existed) goes up once
+    const t = today();
+    for (const d of [addDays(t, -1), t]) {
+      if (!onServer.has(d) && !pending[id + '|' + d] && (getTicks(id, d).size || getWater(id, d).length)) queueDaySave(id, d);
+    }
   }
 
   // The day's list: the group rules for this phase, then the person's own extra rules.
@@ -729,7 +793,7 @@
         const r = await run(() => api.signIn(p.id, pin));
         if (!r) return;
         if (r.status === 'need_code') { state.needCode = true; render(); return; }
-        if (r.status === 'ok') { saveMe({ id: p.id, key: r.key }); state.tab = 'today'; L.step = 'pick'; L.error = ''; render(); syncPush(); }
+        if (r.status === 'ok') { saveMe({ id: p.id, key: r.key }); state.tab = 'today'; L.step = 'pick'; L.error = ''; render(); refresh({ quiet: true }).then(syncPush); }
         else { L.error = statusText(r.status); state.fx.pinError = true; render(); }
       }, () => { L.step = 'pick'; L.error = ''; render(); }));
       return wrap;
@@ -1567,8 +1631,11 @@
   const sheetEl = document.getElementById('sheet');
   sheetEl.addEventListener('click', e => { if (e.target === sheetEl) sheetEl.close(); }); // tap outside to close
   window.addEventListener('hashchange', () => { if (takeCodeFromLink()) refresh(); });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh({ quiet: true }); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { if (saveTimer) saveDays(); } // leaving the app: save now, don't wait
+    else refresh({ quiet: true }).then(saveDays);
+  });
   setInterval(() => { if (!document.hidden && !state.busy) refresh({ quiet: true }); }, 60000);
   render();
-  refresh().then(syncPush);
+  refresh().then(() => { saveDays(); syncPush(); });
 })();

@@ -91,6 +91,16 @@ create table if not exists public.sessions (
 );
 create index if not exists sessions_person on public.sessions (person_id);
 
+-- Each person's checklist ticks and water for a day, so they follow them to any phone.
+create table if not exists public.day_logs (
+  person_id  uuid not null references public.people on delete cascade,
+  day        date not null,
+  ticks      jsonb not null default '[]',   -- ids of ticked items, e.g. ["read","pray"]
+  water      jsonb not null default '[]',   -- each drink in mL, in order (undo takes the last)
+  updated_at timestamptz not null default now(),
+  primary key (person_id, day)
+);
+
 -- Lock the tables: row level security on, no policies, no grants.
 alter table public.people   enable row level security;
 alter table public.pins     enable row level security;
@@ -100,6 +110,7 @@ alter table public.cheers   enable row level security;
 alter table public.sessions enable row level security;
 alter table public.settings enable row level security;
 alter table public.push_subs enable row level security;
+alter table public.day_logs enable row level security;
 revoke all on public.people, public.pins, public.checkins, public.resets, public.cheers, public.sessions, public.settings, public.push_subs from anon, authenticated;
 
 -- ---------- helpers (not reachable from the web) ----------
@@ -199,8 +210,9 @@ drop function if exists public.get_board(date, text, uuid, text);
 -- Signed-in phones see the group with their key; everyone else needs the group code.
 create function public.get_board(p_since date, p_code text default null, p_id uuid default null, p_key text default null) returns json
 language plpgsql security definer set search_path = public as $$
+declare signed_in boolean := p_id is not null and private.session_ok(p_id, p_key) = 'ok';
 begin
-  if not ((p_id is not null and private.session_ok(p_id, p_key) = 'ok') or private.code_ok(p_code)) then
+  if not (signed_in or private.code_ok(p_code)) then
     return json_build_object('status', 'need_code');
   end if;
   return json_build_object(
@@ -217,7 +229,11 @@ begin
       select json_agg(json_build_array(person_id, day)) from public.resets where day >= p_since), '[]'::json),
     'cheers', coalesce((
       select json_agg(json_build_array(from_id, to_id, day)) from public.cheers
-      where day >= private.local_today() - 2), '[]'::json)
+      where day >= private.local_today() - 2), '[]'::json),
+    -- only your own checklist and water, only to your own signed-in phone
+    'days', case when signed_in then coalesce((
+      select json_agg(json_build_array(day, ticks, water)) from public.day_logs
+      where person_id = p_id and day >= private.local_today() - 3), '[]'::json) end
   );
 end $$;
 
@@ -318,6 +334,31 @@ begin
   return json_build_object('status', 'ok');
 end $$;
 
+-- Saves the whole checklist and water log for one day (the phone sends all of it each time).
+create or replace function public.save_day(p_id uuid, p_key text, p_day date, p_ticks jsonb, p_water jsonb) returns json
+language plpgsql security definer set search_path = public as $$
+declare s text := private.session_ok(p_id, p_key);
+begin
+  if s <> 'ok' then return json_build_object('status', s); end if;
+  if p_day not between private.local_today() - 2 and private.local_today() + 1 then
+    return json_build_object('status', 'bad_day');
+  end if;
+  if jsonb_typeof(p_ticks) is distinct from 'array' or jsonb_typeof(p_water) is distinct from 'array' then
+    return json_build_object('status', 'bad_data');
+  end if;
+  if jsonb_array_length(p_ticks) > 40 or jsonb_array_length(p_water) > 100
+     or exists (select 1 from jsonb_array_elements(p_ticks) e
+                where case when jsonb_typeof(e) = 'string' then char_length(e #>> '{}') > 120 else true end)
+     or exists (select 1 from jsonb_array_elements(p_water) e
+                where case when jsonb_typeof(e) = 'number' then (e #>> '{}')::numeric not between 1 and 5000 else true end) then
+    return json_build_object('status', 'bad_data');
+  end if;
+  insert into public.day_logs (person_id, day, ticks, water) values (p_id, p_day, p_ticks, p_water)
+    on conflict (person_id, day) do update set ticks = excluded.ticks, water = excluded.water, updated_at = now();
+  delete from public.day_logs where person_id = p_id and day < private.local_today() - 14;
+  return json_build_object('status', 'ok');
+end $$;
+
 -- ---------- notifications ----------
 
 create or replace function public.save_push(p_id uuid, p_key text, p_sub jsonb) returns json
@@ -382,6 +423,52 @@ begin
   return json_build_object('status', 'ok');
 end $$;
 
+-- What starts the sender. GitHub's own schedule skips most runs, so the database's
+-- clock (pg_cron) checks every 5 minutes and asks GitHub to run the sender when
+-- something is due: the 9pm reminder, or cheers waiting to go out (8am to 11pm).
+-- It needs a GitHub token that can only run this repo's workflows, kept in Vault:
+--   select vault.create_secret('github_pat_...', 'github_dispatch_token');
+create extension if not exists pg_cron;
+create extension if not exists pg_net with schema extensions;
+
+create or replace function private.dispatch_notify(p_kind text default 'auto') returns text
+language plpgsql security definer set search_path = public as $$
+declare tok text;
+begin
+  select decrypted_secret into tok from vault.decrypted_secrets where name = 'github_dispatch_token';
+  if tok is null then return 'no token in vault'; end if;
+  insert into public.settings (key, value) values ('last_dispatch', now()::text)
+    on conflict (key) do update set value = excluded.value;
+  perform net.http_post(
+    url := 'https://api.github.com/repos/Ch3rubim/75hard/actions/workflows/notify.yml/dispatches',
+    body := jsonb_build_object('ref', 'main', 'inputs', jsonb_build_object('kind', p_kind)),
+    headers := jsonb_build_object('Authorization', 'Bearer ' || tok, 'Accept', 'application/vnd.github+json',
+      'Content-Type', 'application/json', 'User-Agent', '75hard-notify', 'X-GitHub-Api-Version', '2022-11-28'),
+    timeout_milliseconds := 10000);
+  return 'sent';
+end $$;
+
+create or replace function private.notify_tick() returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  t timestamp := now() at time zone 'America/Edmonton';
+  d date := t::date;
+  hr int := extract(hour from t);
+  last timestamptz;
+begin
+  if d > date '2027-03-16' then return; end if;  -- HARD_END in config.js
+  -- a run takes a minute or two to start; don't ask twice for the same thing
+  select value::timestamptz into last from public.settings where key = 'last_dispatch';
+  if last > now() - interval '10 minutes' then return; end if;
+  if (hr between 21 and 22 and not exists (select 1 from public.settings where key = 'last_reminder' and value = d::text))
+     or (hr between 8 and 22 and exists (select 1 from public.cheers where not notified and day >= d - 1)) then
+    perform private.dispatch_notify('auto');
+  end if;
+end $$;
+
+revoke all on all functions in schema private from public, anon, authenticated;
+select cron.schedule('75hard-notify', '*/5 * * * *', 'select private.notify_tick()');
+
 -- ---------- organizer tools ----------
 
 create or replace function public.admin_info(p_id uuid, p_key text) returns json
@@ -433,6 +520,7 @@ grant execute on function public.get_board(date, text, uuid, text)              
 grant execute on function public.join_challenge(text, text, text, text)              to anon, authenticated;
 grant execute on function public.sign_in(uuid, text, text)                           to anon, authenticated;
 grant execute on function public.save_push(uuid, text, jsonb)                        to anon, authenticated;
+grant execute on function public.save_day(uuid, text, date, jsonb, jsonb)            to anon, authenticated;
 grant execute on function public.delete_push(uuid, text, text)                       to anon, authenticated;
 grant execute on function public.push_jobs(text, text)                               to anon, authenticated;
 grant execute on function public.push_gone(text, text)                               to anon, authenticated;

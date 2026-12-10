@@ -290,27 +290,9 @@
   const cheersTo = (id, d) => state.cheers.filter(c => c[1] === id && c[2] === d).map(c => c[0]);
   const cheered = (from, to, d) => state.cheers.some(c => c[0] === from && c[1] === to && c[2] === d);
 
-  function lastReset(id, phase, upTo) {
-    let r = null;
-    for (const d of state.resets.get(id) || []) if (d >= phase.start && d <= upTo) r = d;
-    return r;
-  }
-
-  // Days done in a row, counting back from today (or yesterday if today isn't done yet).
-  function streak(id, t, phase) {
-    if (phase.key === 'pre') return 0;
-    const end = phase.key === 'after' ? phase.end : t;
-    const reset = lastReset(id, phase, end);
-    let d = isDone(id, end) ? end : addDays(end, -1);
-    let n = 0;
-    while (d >= phase.start && (!reset || d > reset) && isDone(id, d)) { n++; d = addDays(d, -1); }
-    return n;
-  }
-  // The day someone is on: today's number if done, otherwise the one they're working on.
-  function dayNumber(id, t, phase) {
-    const s = streak(id, t, phase);
-    return isDone(id, t) || phase.key === 'after' ? s : s + 1;
-  }
+  // Days someone said they missed. A miss is just a miss: nobody's count resets,
+  // everyone is on the group's day, and we finish together.
+  const missedDay = (id, d) => (state.resets.get(id) || []).includes(d);
   const groupDay = (t, phase) => Math.min(diffDays(t, phase.start) + 1, phase.length);
 
   // ---------- data loading ----------
@@ -946,33 +928,28 @@
     }
 
     if (phase.key === 'after') {
-      const n = streak(me.id, t, phase);
       let total = 0, best = 0, run = 0;
       for (let i = 0; i < phase.length; i++) {
         const d = addDays(phase.start, i);
         if (isDone(me.id, d)) { total++; run++; best = Math.max(best, run); } else run = 0;
       }
-      const restarts = (state.resets.get(me.id) || []).filter(d => d >= phase.start && d <= phase.end).length;
       const stat = (num, label) => h('div', { class: 'stat' }, h('span', { class: 'stat-num' }, num), h('span', { class: 'muted small' }, label));
       add(topBar('75 Hard is finished'),
-        h('section', { class: 'hero done' }, ring(n / phase.length, 'today'),
-          h('div', { class: 'hero-num' }, liveNum('today', n), h('span', { class: 'of' }, 'days in your final run'))),
+        h('section', { class: 'hero done' }, ring(1, 'today'),
+          h('div', { class: 'hero-num' }, liveNum('today', phase.length), h('span', { class: 'of' }, 'days, together'))),
         h('p', { class: 'hero-caption' }, 'You did hard things.'),
         h('section', { class: 'card recap' }, h('h2', {}, 'Your 75'),
-          h('div', { class: 'stats' }, stat(total, 'days checked in'), stat(best, 'longest run'), stat(restarts, restarts === 1 ? 'restart, owned' : 'restarts, owned'))),
+          h('div', { class: 'stats' }, stat(total, 'days checked in'), stat(best, 'longest run'))),
         grid(me.id, t, phase), journalCard(me, t));
       return box;
     }
 
     const doneToday = isDone(me.id, t);
-    const restartedToday = !doneToday && lastReset(me.id, phase, t) === t;
-    const n = dayNumber(me.id, t, phase);
-    const completed = streak(me.id, t, phase);
-    const gd = groupDay(t, phase);
+    const n = groupDay(t, phase);
     const fans = cheersTo(me.id, t);
-    const hero = h('section', { class: 'hero' + (doneToday ? ' done' : '') + (fx.checked ? ' pop' : '') + (fx.restarted ? ' reset' : '') },
+    const hero = h('section', { class: 'hero' + (doneToday ? ' done' : '') + (fx.checked ? ' pop' : '') },
       h('span', { class: 'hero-glow', 'aria-hidden': 'true' }),
-      ring(completed / phase.length, 'today'),
+      ring((doneToday ? n : n - 1) / phase.length, 'today'),
       h('div', { class: 'hero-num' },
         h('span', { class: 'label' }, 'Day'),
         liveNum('today', n),
@@ -992,22 +969,20 @@
     const milestone = doneToday ? milestoneFor(phase, n) : null;
 
     add(
-      topBar(phase.key === 'soft' ? `75 Soft, day ${gd} of ${phase.length}` : `Group day ${gd} of ${phase.length}`, fmtDate(t)),
+      topBar(phase.name, fmtDate(t)),
       hero,
       milestone ? h('p', { class: 'milestone' + (fx.milestone ? ' fresh' : '') }, milestone)
-        : h('p', { class: 'hero-caption' }, doneToday ? 'Done for today. Rest up.'
-          : restartedToday ? 'You owned it. Your new Day 1 starts tomorrow.' : 'Tick off each one, then check in.'),
+        : h('p', { class: 'hero-caption' }, doneToday ? 'Done for today. Rest up.' : 'Tick off each one, then check in.'),
       specialDay(me, t, phase),
-      restartedToday ? null : checklist(me, t, phase, doneToday),
+      checklist(me, t, phase, doneToday),
       waterCard(me, t, phase),
       journalCard(me, t),
       fans.length ? h('p', { class: 'cheers' }, h('span', { class: 'flame', 'aria-hidden': 'true' }, '🔥'),
         h('span', {}, `${listNames(fans)} cheered you on today.`)) : null);
 
     // Forgot to tap? The server takes the last two days, so offer the oldest open one first.
-    const reset = lastReset(me.id, phase, t);
     const open = [addDays(t, -2), addDays(t, -1)].find(d =>
-      d >= phase.start && (!me.joined || d >= me.joined) && (!reset || d > reset) && !isDone(me.id, d));
+      d >= phase.start && (!me.joined || d >= me.joined) && !missedDay(me.id, d) && !isDone(me.id, d));
     if (open) {
       const label = open === addDays(t, -1) ? `Yesterday (${fmtDate(open)})` : `${weekday(open)} (${fmtDate(open)})`;
       add(h('div', { class: 'card catchup' },
@@ -1018,11 +993,17 @@
               if (await write(() => api.setDone(me.id, state.me.key, open, true))) { state.fx.checkedDay = open; await refresh(); }
             },
           }, 'Yes, check it in'),
-          h('button', { class: 'btn glass', disabled: state.busy, onclick: () => restartSheet(me, t, phase, open) }, 'No, I missed it'))));
+          h('button', {
+            class: 'btn glass', disabled: state.busy, onclick: async () => {
+              if (await write(() => api.restart(me.id, state.me.key, open))) {
+                await refresh();
+                toast('That’s OK. Keep going with us today.');
+              }
+            },
+          }, 'No, I missed it'))));
     }
 
-    add(notifyCard(), installCard(), planNudge(me, t), grid(me.id, t, phase),
-      h('button', { class: 'btn link center', onclick: () => restartSheet(me, t, phase) }, 'I missed a day'));
+    add(notifyCard(), installCard(), planNudge(me, t), grid(me.id, t, phase));
     return box;
   }
 
@@ -1068,10 +1049,7 @@
   function actionBar(me, t, phase) {
     if (phase.key !== 'soft' && phase.key !== 'hard') return null;
     const doneToday = isDone(me.id, t);
-    const n = dayNumber(me.id, t, phase);
-    if (!doneToday && lastReset(me.id, phase, t) === t) {
-      return h('div', { class: 'action done' }, h('div', { class: 'done-pill quiet', role: 'status' }, 'Day 1 starts tomorrow'));
-    }
+    const n = groupDay(t, phase);
     if (!doneToday) {
       const left = tasksFor(me, t, phase).filter(x => !x.done).length;
       if (left) {
@@ -1265,7 +1243,6 @@
 
   let gridIntroDone = false;
   function grid(id, t, phase) {
-    const reset = new Set(state.resets.get(id) || []);
     const cells = [];
     const intro = !gridIntroDone && !reducedMotion();
     gridIntroDone = true;
@@ -1274,7 +1251,6 @@
       const d = addDays(phase.start, i);
       let cls = 'cell', label, style = null;
       if (isDone(id, d)) { cls += ' done'; label = 'done'; style = `--c:${auroraAt(i / (phase.length - 1))}`; }
-      else if (reset.has(d)) { cls += ' missed'; label = 'missed, restarted'; }
       else if (d < t) { cls += ' empty'; label = 'not checked in'; }
       else if (d === t) { label = 'today, not done yet'; }
       else { cls += ' future'; label = 'coming up'; }
@@ -1285,43 +1261,8 @@
     }
     return h('section', { class: 'grid-wrap', 'aria-label': `Your ${phase.length} days` },
       h('div', { class: 'grid-head' }, h('h2', {}, `Your ${phase.length} days`), h('p', { class: 'legend' },
-        h('span', {}, h('i', { class: 'cell done', style: `--c:${auroraAt(.3)}` }), 'Done'),
-        h('span', {}, h('i', { class: 'cell missed' }), 'Restarted'))),
+        h('span', {}, h('i', { class: 'cell done', style: `--c:${auroraAt(.3)}` }), 'Done'))),
       h('ol', { class: 'grid' + (intro ? ' intro' : '') }, cells));
-  }
-
-  // ----- restart -----
-  function restartSheet(me, t, phase, presetDay) {
-    const y = addDays(t, -1);
-    const options = [[t, 'Today']];
-    if (y >= phase.start) options.push([y, 'Yesterday']);
-    let pick = presetDay || null;
-    const sheet = document.getElementById('sheet');
-    const draw = () => {
-      sheet.replaceChildren(h('form', { method: 'dialog', class: 'sheet-body' },
-        h('span', { class: 'grabber', 'aria-hidden': 'true' }),
-        h('h2', {}, 'Own it and restart'),
-        h('p', { class: 'muted' }, `Your count goes back to Day 1 and you keep going with the group. We still finish together on ${fmtLong(C.HARD_END)}.`),
-        presetDay ? null : h('fieldset', { class: 'choice' },
-          h('legend', {}, 'Which day did you miss?'),
-          options.map(([d, label]) => h('label', {},
-            h('input', { type: 'radio', name: 'missed', value: d, checked: pick === d, onchange: () => { pick = d; draw(); } }),
-            `${label} (${fmtDate(d)})`))),
-        h('div', { class: 'row-2' },
-          h('button', { class: 'btn glass', value: 'cancel' }, 'Cancel'),
-          h('button', {
-            class: 'btn danger', type: 'button', disabled: !pick || state.busy, onclick: async () => {
-              const ok = await write(() => api.restart(me.id, state.me.key, pick));
-              sheet.close();
-              if (!ok) return;
-              state.fx.restarted = true;
-              await refresh();
-              toast('Back to Day 1. Own it in the chat and keep going.');
-            },
-          }, 'Restart at Day 1'))));
-    };
-    draw();
-    sheet.showModal();
   }
 
   // ----- group -----
@@ -1358,13 +1299,12 @@
 
   function personRow(me, p, t, phase, active) {
     const done = isDone(p.id, t);
-    const n = active || phase.key === 'after' ? dayNumber(p.id, t, phase) : null;
     return h('li', { class: 'prow' + (done ? ' done' : '') },
       h('button', { class: 'pmain', onclick: () => personSheet(p) },
         avatar(p, done ? 'ringed' : ''),
         h('span', { class: 'who' },
           h('span', { class: 'pname' }, p.name, p.id === me.id ? h('span', { class: 'you' }, ' (you)') : null, isBirthday(p, t) ? ' 🎂' : null, p.admin ? h('span', { class: 'badge' }, 'Organizer') : null),
-          h('span', { class: 'sub' }, n != null ? `Day ${n}` : '', !hasPlan(p) ? (n != null ? ', no plan yet' : 'No plan yet') : '')),
+          !hasPlan(p) ? h('span', { class: 'sub' }, 'No plan yet') : null),
         done ? icon('check', 'done-mark') : null),
       cheerButton(me, p, t));
   }
@@ -1434,7 +1374,7 @@
         avatar(p, 'lg' + (isDone(p.id, t) ? ' ringed' : '')),
         h('div', {},
           h('h2', {}, p.name),
-          h('p', { class: 'muted' }, phase.key === 'pre' ? 'Starting soon' : `Day ${dayNumber(p.id, t, phase)}${isDone(p.id, t) ? ', done today' : ', still going'}`))),
+          h('p', { class: 'muted' }, phase.key === 'pre' ? 'Starting soon' : phase.key === 'after' ? 'Finished with us' : isDone(p.id, t) ? 'Done today' : 'Still going'))),
       me ? cheerButton(me, p, t, true) : null,
       fans.length ? h('p', { class: 'muted small' }, `🔥 from ${listNames(fans)} today`) : null,
       recent.length ? h('div', {}, h('h3', { class: 'mini-title' }, 'Last two weeks'), h('ol', { class: 'grid mini' }, recent)) : null,
@@ -1614,7 +1554,7 @@
       h('section', { class: 'card' }, h('h2', {}, 'Check in'),
         h('p', {}, 'Tick off your list on the Today page, then tap Check in and post your ✅ in the chat. Checking in after midnight still counts for the day before, until 3am. Forgot to tap? You can still check in the last two days.')),
       h('section', { class: 'card' }, h('h2', {}, 'Miss a day'),
-        h('p', {}, 'Restart at Day 1. Own it in the chat and keep going with the group. We still finish together.')),
+        h('p', {}, 'If you miss a day, you miss a day. Nobody starts over. Pick it back up the next day and keep going with the group. We’re here to encourage, not embarrass, and we finish together.')),
       h('section', { class: 'card' }, h('h2', {}, 'Change your plan'),
         h('p', {}, 'You’re free to. Write it in My plan and tell the group, so we can keep you accountable. You can also add your own extra rules there, like no social media.')),
       h('section', { class: 'card' }, h('h2', {}, '75 Soft in December'),
